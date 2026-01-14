@@ -7,7 +7,7 @@ import torch
 import pytest
 import ttnn
 from models.experimental.stable_diffusion_xl_base.tt.tt_embedding import TtTimestepEmbedding
-from models.experimental.stable_diffusion_xl_base.refiner.tt.model_configs import RefinerModelOptimisations
+from models.experimental.stable_diffusion_xl_base.refiner.tt.model_configs import RefinerModelOptimisationsBase
 from diffusers import UNet2DConditionModel
 from tests.ttnn.utils_for_testing import assert_with_pcc
 from models.common.utility_functions import torch_random
@@ -29,7 +29,7 @@ def test_embedding(device, input_shape, module_path, is_ci_env, reset_seeds, lin
     torch_embedding = eval("unet." + module_path)
     assert torch_embedding is not None, f"{module_path} is not a valid UNet module"
 
-    model_config = RefinerModelOptimisations()
+    model_config = RefinerModelOptimisationsBase()
     tt_embedding = TtTimestepEmbedding(
         device, state_dict, module_path, model_config, linear_weights_dtype=linear_weights_dtype
     )
