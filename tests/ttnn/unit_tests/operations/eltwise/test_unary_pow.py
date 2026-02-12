@@ -7,6 +7,7 @@ import pytest
 import ttnn
 from tests.ttnn.utils_for_testing import (
     assert_with_ulp,
+    assert_allclose,
     generate_all_bfloat16_bitpatterns,
     flush_subnormal_values_to_zero,
 )
@@ -25,24 +26,32 @@ def generate_clean_bf16_tensor(dtype=torch.bfloat16):
     return fp32.to(dtype)
 
 
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
 @pytest.mark.parametrize("exponent", [2.0, -2.0, -3.56, 0.5, -0.5, -0.566, -2])
-def test_pow(exponent, device):
+def test_pow(exponent, device, dtype):
     torch.manual_seed(42)
-    torch_base = torch.rand([4, 4], dtype=torch.bfloat16)
+
+    torch_dtype = getattr(torch, dtype)
+    ttnn_dtype = getattr(ttnn, dtype)
+
+    torch_base = torch.rand([4, 4], dtype=torch_dtype)
     torch_output = torch.pow(torch_base, exponent)
-    ttnn_base = ttnn.from_torch(torch_base, layout=ttnn.TILE_LAYOUT, device=device)
+    ttnn_base = ttnn.from_torch(torch_base, dtype=ttnn_dtype, layout=ttnn.TILE_LAYOUT, device=device)
 
     ttnn_output = ttnn.pow(ttnn_base, exponent)
     ttnn_output = ttnn.to_torch(ttnn_output)
 
-    assert_with_ulp(torch_output, ttnn_output, 1)
+    if dtype == "float32":
+        assert_allclose(torch_output, ttnn_output, atol=2.5e-4, rtol=5e-7)
+    else:
+        assert_with_ulp(torch_output, ttnn_output, 1)
 
 
 @pytest.mark.parametrize("exponent", [0.0, 1.0, 2.0, 3.0, -1.0])
 def test_pow_arange_masking(exponent, device):
     # Generate all possible bit pattern for bf16
     tt_input = generate_clean_bf16_tensor(torch.bfloat16)
-    # If input is subnormal then we assume hardware will flush it to 0.0
+    # If input is subnormal then we assume hardware will flush to 0.0
     tt_input = flush_subnormal_values_to_zero(tt_input)
 
     tt_in = ttnn.from_torch(
@@ -58,7 +67,7 @@ def test_pow_arange_masking(exponent, device):
 
     tt_result = ttnn.pow(tt_in, exponent)
     result = ttnn.to_torch(tt_result)
-    # If expected output is subnormal then its calculated value should be 0.0 (hardware assumed to flush to 0.0)
+    # If expected output is subnormal, Flush to 0.0 (hardware assumed to flush to 0.0)
     result = flush_subnormal_values_to_zero(result)
     golden = flush_subnormal_values_to_zero(golden)
 
@@ -94,3 +103,30 @@ def test_power_as_activation(device, op_type, exponent):
     tt_out = ttnn.to_torch(z_tt)
 
     assert_with_ulp(z_torch, tt_out, 1)
+
+
+@pytest.mark.parametrize("exponent", [0.25, 0.5, 0.75, -0.25, -0.5, -0.75])
+def test_pow_arange_masking_fp32(exponent, device):
+    tt_input = generate_clean_bf16_tensor(torch.float32)
+
+    tt_input = flush_subnormal_values_to_zero(tt_input)
+    in_range = (tt_input.abs() >= 1e-4) & (tt_input.abs() <= 1e4)
+    tt_input = tt_input[in_range]
+
+    tt_in = ttnn.from_torch(
+        tt_input,
+        dtype=ttnn.float32,
+        device=device,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+    golden_function = ttnn.get_golden_function(ttnn.pow)
+    golden = golden_function(tt_input, exponent, device=device)
+
+    tt_result = ttnn.pow(tt_in, exponent)
+    result = ttnn.to_torch(tt_result)
+    result = flush_subnormal_values_to_zero(result)
+    golden = flush_subnormal_values_to_zero(golden)
+
+    assert_allclose(golden, result, atol=5e-4, rtol=8e-7)
