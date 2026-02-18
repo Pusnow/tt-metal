@@ -43,14 +43,15 @@ class PreSDPA:
         position_ids,
         dkv_matmul_weights_tensor,
         dkv_rmsnorm_gamma_tensor,
+        scale,
         epsilon=1e-6,
         num_qnope_heads=64,
         num_qrope_heads=64,
         qnope_head_dim=128,
         qrope_head_dim=64,
         heads_per_row=8,
-        knope_dim=512,
-        krope_dim=64,
+        nope_dim=512,
+        rope_dim=64,
     ):
         """
         PyTorch reference implementation for validation.
@@ -79,6 +80,7 @@ class PreSDPA:
             - qrope_output: [num_qrope_heads, 1, qrope_head_dim] after RoPE
             - sdpa_interleaved: [8, 8, 576] interleaved QNOPE/QROPE output for SDPA
         """
+        from models.demos.deepseek_v3_b1.micro_ops.flash_mla.op import FlashMLADecode
         from models.demos.deepseek_v3_b1.micro_ops.rope.op import RopeSingleCore
 
         def rmsnorm(x, gamma):
@@ -113,35 +115,21 @@ class PreSDPA:
         # Reshape back: [1, 64, 1, 64] -> [64, 1, 64]
         qrope_output = qrope_output_reshaped.squeeze(0).permute(1, 0, 2)  # [64, 1, 64]
 
-        # CreateQHeads: Combine QNOPE and QROPE outputs for SDPA
-        # After 3-phase tilization, output is [64, 576] where each row is one head:
-        #   row[i] = [qnope_first256[i], qnope_second256[i], qrope[i]] = [qnope[512], qrope[64]]
-        # Heads are grouped by receiver core: 8 cores × 8 heads = 64 rows
-        num_rows = num_qnope_heads // heads_per_row  # 8 receiver cores
-        qnope_out_dim = qnope_output.shape[2]  # 512
-        combined_head_dim = qnope_out_dim + qrope_head_dim  # 512 + 64 = 576
+        # Combine QNOPE and QROPE outputs
+        combined_head_dim = nope_dim + rope_dim  # 512 + 64 = 576
 
-        # Reshape qnope_output: [64, 1, 512] -> [8, 8, 512]
-        qnope_reshaped = qnope_output.squeeze(1).reshape(num_rows, heads_per_row, qnope_out_dim)
-
-        # Reshape qrope_output: [64, 1, 64] -> [8, 8, 64]
-        qrope_reshaped = qrope_output.squeeze(1).reshape(num_rows, heads_per_row, qrope_head_dim)
-
-        # Build [8, 8, 576] then reshape to [64, 576] for tilized output format
-        sdpa_interleaved = torch.zeros(num_rows, heads_per_row, combined_head_dim, dtype=qnope_output.dtype)
-        sdpa_interleaved[:, :, :qnope_out_dim] = qnope_reshaped
-        sdpa_interleaved[:, :, qnope_out_dim:] = qrope_reshaped
-        # Reshape: [8, 8, 576] -> [64, 576] (each row = one head)
-        sdpa_interleaved = sdpa_interleaved.reshape(num_rows * heads_per_row, combined_head_dim)
+        full_q = torch.concat([qnope_output, qrope_output], dim=-1).reshape(1, 1, num_qnope_heads, combined_head_dim)
 
         # KV Cache Branch
         dkv = input_layernorm @ dkv_matmul_weights_tensor
-        kv, k_rope = torch.split(dkv, [knope_dim, krope_dim], dim=-1)
+        kv, k_rope = torch.split(dkv, [nope_dim, rope_dim], dim=-1)
         kv = rmsnorm(kv, dkv_rmsnorm_gamma_tensor)
         k_rope = RopeSingleCore.golden(k_rope, cos_tensor, sin_tensor, position_ids).squeeze(0)
-        full_kv_cache_tensor = torch.cat([kv, k_rope], dim=-1)
 
-        return qnope_output, qrope_output, sdpa_interleaved, full_kv_cache_tensor
+        full_kv = torch.cat([kv, k_rope], dim=-1).reshape(1, 1, 1, combined_head_dim)
+
+        output = FlashMLADecode.golden(full_q, full_kv, position_ids, nope_dim, scale)
+        return full_q, full_kv
 
     @staticmethod
     def op(
@@ -161,6 +149,8 @@ class PreSDPA:
         dkv_rmsnorm_gamma_tensor,
         kv_cache_tensor,
         position_id,
+        position_ids_replicated,
+        scale,
         output_tensor,
         sdpa_kv_cache_buffer,
         sdpa_out_interm_buffer,
@@ -230,6 +220,7 @@ class PreSDPA:
         kv_cache_tensors_per_device = ttnn.get_device_tensors(kv_cache_tensor)
         sdpa_out_interm_buffers_per_device = ttnn.get_device_tensors(sdpa_out_interm_buffer)
         sdpa_kv_cache_buffers_per_device = ttnn.get_device_tensors(sdpa_kv_cache_buffer)
+        position_ids_replicated_tensors_per_device = ttnn.get_device_tensors(position_ids_replicated)
 
         # Semaphore addresses (only needed for CCL mode)
         out_ready_sem_addr = 0
@@ -1033,6 +1024,67 @@ class PreSDPA:
             ("kv_cache_intermed_cb", kv_cache_intermed_cb),
         ]
 
+        # Flash MLA named compile-time args
+        flash_mla_brisc_named_compile_time_args = [
+            ("vDHt", vDHt),
+            ("Sk_chunk_t", Sk_chunk_t),
+            ("num_cores_per_head", num_cores_per_head),
+            ("reducer_semaphore_id", reducer_semaphore_id),
+            ("k_chunk_size", k_chunk_size),
+            ("q_tile_height", Q_TILE_HEIGHT),
+            ("DHt", DHt),
+            ("num_mcast_dests", num_mcast_dests),
+            ("mcast_semaphore_id", mcast_semaphore_id),
+            ("ncrisc_brisc_sync_semaphore_id", ncrisc_brisc_sync_semaphore_id),
+            ("k_page_size", k_page_size),
+            ("k_num_pages", k_num_pages),
+            ("num_tree_reduction_steps", grid.NUM_TREE_REDUCTION_STEPS),
+            ("receiver_ready_semaphore_id", receiver_ready_semaphore_id),
+            ("cb_k_in", cb_k_in),
+            ("cb_out_in", cb_out_in),
+            ("cb_ms_in", cb_ms_in),
+            ("cb_out_o", cb_out_o),
+            ("cb_out_ms", cb_out_ms),
+        ]
+        flash_mla_ncrisc_named_compile_time_args = [
+            ("St", St),
+            ("DHt", DHt),
+            ("Sk_chunk_t", Sk_chunk_t),
+            ("num_cores_per_head", num_cores_per_head),
+            ("k_chunk_size", k_chunk_size),
+            ("q_chunk_size_bytes", q_chunk_size_bytes),
+            ("num_mcast_dests", num_mcast_dests),
+            ("mcast_semaphore_id", mcast_semaphore_id),
+            ("k_page_size", k_page_size),
+            ("k_num_pages", k_num_pages),
+            ("ncrisc_brisc_sync_semaphore_id", ncrisc_brisc_sync_semaphore_id),
+            ("receiver_ready_semaphore_id", receiver_ready_semaphore_id),
+            ("cb_q_in", cb_q_in),
+            ("cb_k_in", cb_k_in),
+        ]
+        flash_mla_trisc_named_compile_time_args = [
+            ("St", St),
+            ("DHt", DHt),
+            ("vDHt", vDHt),
+            ("PNHt", PNHt),
+            ("Sk_chunk_t", Sk_chunk_t),
+            ("k_chunk_size", k_chunk_size),
+            ("num_cores_per_head", num_cores_per_head),
+            ("q_heads_parallel_factor", B),
+            ("scale_fp32", float_to_uint32(scale)),
+            ("num_tree_reduction_steps", grid.NUM_TREE_REDUCTION_STEPS),
+            ("dst_size", dst_size),
+            ("cb_q_in", cb_q_in),
+            ("cb_k_in", cb_k_in),
+            ("cb_interm_out", cb_interm_out),
+            ("cb_interm_ms", cb_interm_ms),
+            ("cb_out_in", cb_out_in),
+            ("cb_ms_in", cb_ms_in),
+            ("cb_out_o", cb_out_o),
+            ("cb_out_ms", cb_out_ms),
+            ("cb_out_final", cb_out_final),
+        ]
+
         # Create tile descriptor for proper tile dimensions
         tile_descriptor = ttnn.TileDescriptor(interpreted_tile)
 
@@ -1085,6 +1137,7 @@ class PreSDPA:
                 kv_cache_tensor_device = kv_cache_tensors_per_device[device_idx]
                 sdpa_kv_cache_buffer_device = sdpa_kv_cache_buffers_per_device[device_idx]
                 sdpa_out_interm_buffer_device = sdpa_out_interm_buffers_per_device[device_idx]
+                position_ids_replicated_device = position_ids_replicated_tensors_per_device[device_idx]
 
                 # Get worker core from per-device input tensor shard grid
                 device_local = input_tensor_device.device()
@@ -1777,7 +1830,8 @@ class PreSDPA:
                     + dkv_matmul_ncrisc_named_compile_time_args
                     + kv_rmsnorm_ncrisc_named_compile_time_args
                     + dkv_gather_sender_named_compile_time_args
-                    + krope_ncrisc_named_compile_time_args,
+                    + krope_ncrisc_named_compile_time_args
+                    + flash_mla_ncrisc_named_compile_time_args,
                     # NCRISC common runtime args:
                     ncrisc_common_runtime_args=ncrisc_bcast_common_args,
                     # BRISC named compile-time args: bcast + rmsnorm reader (for gamma setup) + mcast sender + matmul + gather_reduce receiver + matmul2 + mcast2 + matmul3 + qrope + create_q_heads + dkv_matmul + dkv_gather_receiver + kv_rmsnorm
@@ -1793,7 +1847,8 @@ class PreSDPA:
                     + create_q_heads_brisc_named_compile_time_args
                     + dkv_gather_receiver_named_compile_time_args
                     + kv_rmsnorm_brisc_named_compile_time_args
-                    + kv_cache_brisc_named_compile_time_args,
+                    + kv_cache_brisc_named_compile_time_args
+                    + flash_mla_brisc_named_compile_time_args,
                     # BRISC common runtime args: bcast args
                     brisc_common_runtime_args=brisc_bcast_common_args
                     + [int(kv_cache_tensor_device.buffer_address()), position_id],
@@ -1810,7 +1865,8 @@ class PreSDPA:
                     + dkv_matmul_trisc_named_compile_time_args
                     + kv_rmsnorm_trisc_named_compile_time_args
                     + krope_trisc_named_compile_time_args
-                    + kv_cache_trisc_named_compile_time_args,
+                    + kv_cache_trisc_named_compile_time_args
+                    + flash_mla_trisc_named_compile_time_args,
                     # TRISC common runtime args (shared by all cores)
                     trisc_common_runtime_args=trisc_common_runtime_args,
                     trisc_compute_config=ttnn.ComputeConfigDescriptor(
@@ -1985,6 +2041,7 @@ class PreSDPA:
                 kv_cache_tensor,
                 sdpa_kv_cache_buffer,
                 sdpa_out_interm_buffer,
+                position_ids_replicated,
                 output_tensor,
             ],
             mesh_program_descriptor,

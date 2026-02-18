@@ -40,7 +40,7 @@ def create_fabric_router_config(max_payload_size):
 @pytest.mark.parametrize("secondary_cluster_axis", [1])
 @pytest.mark.parametrize("mesh_rows, mesh_cols", [(4, 2), (1, 1)])
 @pytest.mark.parametrize("num_iters", [(1)])
-@pytest.mark.parametrize("position_id", [0, 2130])
+@pytest.mark.parametrize("position_id", [128, 32 * 1024 - 1])
 @pytest.mark.parametrize(
     "device_params",
     [
@@ -90,6 +90,9 @@ def test_pre_sdpa(
     shape = (1, 7168)
     matmul_weights_shape = (7168, 1536)
 
+    max_seq_len = 32 * 1024
+    assert position_id < max_seq_len, f"Position ID {position_id} must be less than max sequence length {max_seq_len}"
+
     # Head configuration
     NUM_QNOPE_HEADS = 64
     NUM_QROPE_HEADS = 64
@@ -102,6 +105,8 @@ def test_pre_sdpa(
     KROPE_DIM = 64
 
     assert QROPE_HEAD_DIM == KROPE_DIM, "Qrope and Krope head dimensions must match"
+
+    scale = (QNOPE_HEAD_DIM + QROPE_HEAD_DIM) ** -0.5
 
     # Qnope/Qrope grid configuration (must match head configuration)
     QNOPE_GRID_COLS = 8  # 8 Qnope cores per row (1 head each)
@@ -271,7 +276,6 @@ def test_pre_sdpa(
     # ========================================================================
     # Create RoPE tensors (sin, cos, trans_mat)
     # ========================================================================
-    max_seq_len = 8192
     position_ids = torch.tensor([position_id])  # [batch]
 
     # Create cos/sin matrices in Meta-style format
@@ -682,6 +686,24 @@ def test_pre_sdpa(
         mesh_mapper=ttnn.ReplicateTensorToMesh(submesh),
     )
 
+    position_replicated = torch.full((device_grid_size.x * device_grid_size.y, 1), position_id, dtype=torch.int32)
+    pos_core_grid = ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(device_grid_size.x - 1, device_grid_size.y - 1))]
+    )
+    pos_mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(pos_core_grid, (1, 1), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    tt_position_ids_replicated = ttnn.from_torch(
+        position_replicated,
+        dtype=ttnn.int32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=submesh,
+        memory_config=pos_mem_config,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(submesh),
+    )
+
     # ========================================================================
     # Run pre-SDPA operation
     # ========================================================================
@@ -704,7 +726,9 @@ def test_pre_sdpa(
             ttnn_dkv_matmul_weights,
             ttnn_dkv_rmsnorm_gamma,
             ttnn_kv_cache,
-            position_ids,
+            position_id,
+            tt_position_ids_replicated,
+            scale,
             ttnn_sdpa_input_output,
             sdpa_kv_cache_buffer,
             sdpa_out_interm_buffer,
@@ -732,7 +756,7 @@ def test_pre_sdpa(
     logger.info("Computing golden reference...")
 
     # Golden uses unshuffled weights (sequential output: all QNOPE, then all QROPE)
-    _, _, torch_sdpa_expected, torch_kv_cache_expected = PreSDPA.golden(
+    torch_sdpa_expected, torch_kv_cache_expected = PreSDPA.golden(
         torch_input,
         torch_gamma,
         torch_matmul_weights,
@@ -744,14 +768,15 @@ def test_pre_sdpa(
         position_ids,
         torch_dkv_matmul_weights,
         torch_dkv_rmsnorm_gamma,
+        scale,
         epsilon=epsilon,
         num_qnope_heads=NUM_QNOPE_HEADS,
         num_qrope_heads=NUM_QROPE_HEADS,
         qnope_head_dim=QNOPE_HEAD_DIM,
         qrope_head_dim=QROPE_HEAD_DIM,
         heads_per_row=HEADS_PER_ROW,
-        knope_dim=KNOPE_DIM,
-        krope_dim=KROPE_DIM,
+        nope_dim=KNOPE_DIM,
+        rope_dim=KROPE_DIM,
     )
 
     slice_size = sdpa_input_output_shape[0]
@@ -770,7 +795,7 @@ def test_pre_sdpa(
         # Golden SDPA Input shape: [64, 576] (already reshaped by golden function)
         # Each row is one head: [qnope[512], qrope[64]]
         # 8 cores × 8 heads = 64 rows
-        torch_sdpa_input_expected_flat = torch_sdpa_expected
+        torch_sdpa_input_expected_flat = torch_sdpa_expected.squeeze(0, 1)
         if received.shape != torch_sdpa_input_expected_flat.shape:
             logger.error(
                 f"Shape mismatch at device {device_idx}: got {received.shape}, expected {torch_sdpa_input_expected_flat.shape}"

@@ -27,6 +27,20 @@ void kernel_main() {
         .vc = get_arg_val<uint32_t>(arg_idx++),
         .output_core_noc_x = get_arg_val<uint32_t>(arg_idx++),
         .output_core_noc_y = get_arg_val<uint32_t>(arg_idx++),
+        .St = get_named_compile_time_arg_val("St"),
+        .DHt = get_named_compile_time_arg_val("DHt"),
+        .Sk_chunk_t = get_named_compile_time_arg_val("Sk_chunk_t"),
+        .num_cores_per_head = get_named_compile_time_arg_val("num_cores_per_head"),
+        .k_chunk_size = get_named_compile_time_arg_val("k_chunk_size"),
+        .q_chunk_size_bytes = get_named_compile_time_arg_val("q_chunk_size_bytes"),
+        .num_mcast_dests = get_named_compile_time_arg_val("num_mcast_dests"),
+        .mcast_semaphore_id = get_named_compile_time_arg_val("mcast_semaphore_id"),
+        .k_page_size = get_named_compile_time_arg_val("k_page_size"),
+        .k_num_pages = get_named_compile_time_arg_val("k_num_pages"),
+        .ncrisc_brisc_sync_semaphore_id = get_named_compile_time_arg_val("ncrisc_brisc_sync_semaphore_id"),
+        .receiver_ready_semaphore_id = get_named_compile_time_arg_val("receiver_ready_semaphore_id"),
+        .cb_q_in = get_named_compile_time_arg_val("cb_q_in"),
+        .cb_k_in = get_named_compile_time_arg_val("cb_k_in"),
     };
 
 #elif defined(COMPILE_FOR_BRISC)
@@ -52,6 +66,22 @@ void kernel_main() {
         .mcast_end_x = mcast_end_x,
         .mcast_end_y = mcast_end_y,
         .tree_reduction_info = tree_reduction_info,
+        .Sk_chunk_t = get_named_compile_time_arg_val("Sk_chunk_t"),
+        .num_cores_per_head = get_named_compile_time_arg_val("num_cores_per_head"),
+        .reducer_semaphore_id = get_named_compile_time_arg_val("reducer_semaphore_id"),
+        .k_chunk_size = get_named_compile_time_arg_val("k_chunk_size"),
+        .q_tile_height = get_named_compile_time_arg_val("q_tile_height"),
+        .DHt = get_named_compile_time_arg_val("DHt"),
+        .num_mcast_dests = get_named_compile_time_arg_val("num_mcast_dests"),
+        .mcast_semaphore_id = get_named_compile_time_arg_val("mcast_semaphore_id"),
+        .ncrisc_brisc_sync_semaphore_id = get_named_compile_time_arg_val("ncrisc_brisc_sync_semaphore_id"),
+        .k_num_pages = get_named_compile_time_arg_val("k_num_pages"),
+        .num_tree_reduction_steps = num_tree_reduction_steps,
+        .receiver_ready_semaphore_id = get_named_compile_time_arg_val("receiver_ready_semaphore_id"),
+        .cb_k_in = get_named_compile_time_arg_val("cb_k_in"),
+        .cb_out_in = get_named_compile_time_arg_val("cb_out_in"),
+        .cb_ms_in = get_named_compile_time_arg_val("cb_ms_in"),
+        .cb_out_ms = get_named_compile_time_arg_val("cb_out_ms"),
     };
 
 #elif defined(COMPILE_FOR_TRISC)
@@ -77,6 +107,18 @@ void kernel_main() {
         .core_num_in_output = core_num_in_output,
         .is_sender_after_reduce = is_sender_after_reduce,
         .tree_reduction_info = tree_reduction_info,
+        .k_chunk_size = get_named_compile_time_arg_val("k_chunk_size"),
+        .num_cores_per_head = get_named_compile_time_arg_val("num_cores_per_head"),
+        .num_tree_reduction_steps = num_tree_reduction_steps,
+        .cb_q_in = get_named_compile_time_arg_val("cb_q_in"),
+        .cb_k_in = get_named_compile_time_arg_val("cb_k_in"),
+        .cb_interm_out = get_named_compile_time_arg_val("cb_interm_out"),
+        .cb_interm_ms = get_named_compile_time_arg_val("cb_interm_ms"),
+        .cb_out_in = get_named_compile_time_arg_val("cb_out_in"),
+        .cb_ms_in = get_named_compile_time_arg_val("cb_ms_in"),
+        .cb_out_o = get_named_compile_time_arg_val("cb_out_o"),
+        .cb_out_ms = get_named_compile_time_arg_val("cb_out_ms"),
+        .cb_out_final = get_named_compile_time_arg_val("cb_out_final"),
     };
 #endif
 

@@ -425,6 +425,9 @@ class FlashMLADecode:
             f"k_chunk_size ({k_chunk_size}) must match KV cache shard height ({kv_shard_height}). "
             f"Each KV shard should contain exactly one k_chunk."
         )
+        print(" q shape: ", q_shape)
+        print(" k shape: ", k_shape)
+        print(" kv shard shape: ", kv_shard_shape)
 
         # B = number of Q shards (output cores), each processing num_q_heads_per_core heads
         B = total_q_heads // num_q_heads_per_core
