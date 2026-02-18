@@ -5,7 +5,6 @@
 #pragma once
 
 #include "internal/debug/watcher_common.h"
-#include "core_config.h"
 #include "dev_mem_map.h"
 
 #if defined(WATCHER_ENABLED) && !defined(WATCHER_DISABLE_ASSERT) && !defined(FORCE_WATCHER_OFF)
@@ -18,12 +17,12 @@ inline void assert_and_hang(uint32_t line_num, debug_assert_type_t assert_type =
         v->tripped = assert_type;
         std::uint64_t cpu_index = 0;
 #if defined(ARCH_QUASAR)
-        // TODO: The below code is recurring on Quasar.
-        // It needs to be in a get_cpu_idx() API for Quasar
+        // TODO: This logic should be moved to an internal get_cpu_idx() API.
+        // Deferred to a follow-up PR
 #if defined(COMPILE_FOR_TRISC)
         std::uint32_t neo_id = ckernel::csr_read<ckernel::CSR::NEO_ID>();
         std::uint32_t trisc_id = ckernel::csr_read<ckernel::CSR::TRISC_ID>();
-        cpu_index = MaxDMProcessorsPerCoreType + NUM_TRISC_CORES * neo_id + trisc_id;  // after 8 DM cores
+        cpu_index = NUM_DM_CORES + NUM_TRISC_CORES * neo_id + trisc_id;  // after 8 DM cores
 #else
         asm volatile("csrr %0, mhartid" : "=r"(cpu_index));
 #endif

@@ -10,6 +10,8 @@
 #include <unordered_set>
 #include <variant>
 #include <vector>
+#include <thread>
+#include <chrono>
 
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/core_coord.hpp>
@@ -48,16 +50,16 @@ static void RunTest(
     auto* device = mesh_device->get_devices()[0];
     const auto& hal = tt::tt_metal::MetalContext::instance().hal();
     bool is_quasar = hal.get_arch() == tt::ARCH::QUASAR;
-    constexpr uint32_t line_num = 67;  // Note: this should match the assert line # in watcher_asserts.cpp
+    constexpr uint32_t line_num = 63;  // Note: this should match the assert line # in watcher_asserts.cpp
     const std::string kernel = "tests/tt_metal/tt_metal/test_kernels/misc/watcher_asserts.cpp";
 
     // Depending on riscv type, choose one core to run the test on (since the test hangs the board).
     CoreCoord logical_core, virtual_core;
     // Set up the kernel on the correct risc
     KernelHandle assert_kernel;
-    auto procesor_idx =
+    auto processor_idx =
         hal.get_processor_index(processor.core_type, processor.processor_class, processor.processor_type);
-    std::string risc = hal.get_processor_class_name(processor.core_type, procesor_idx, false).c_str();
+    std::string risc = hal.get_processor_class_name(processor.core_type, processor_idx, false);
     switch (processor.core_type) {
         case HalProgrammableCoreType::TENSIX:
             logical_core = {0, 0};
@@ -85,12 +87,9 @@ static void RunTest(
                 case HalProcessorClassType::COMPUTE:
                     // TODO: Watcher features are temporarily skipped on Quasar until basic runtime bring-up is complete
                     if (is_quasar) {
-                        GTEST_SKIP();
+                        GTEST_SKIP() << "Compute kernel watcher tests skipped on Quasar until TRISC runtime bring-up "
+                                        "is complete";
                     }
-                    TT_FATAL(
-                        0 <= processor.processor_type && processor.processor_type < 3,
-                        "processor_id {} must be 0, 1, or 2 for COMPUTE",
-                        processor.processor_type);
                     assert_kernel = CreateKernel(
                         program_,
                         kernel,
@@ -100,26 +99,24 @@ static void RunTest(
             }
             break;
         case HalProgrammableCoreType::ACTIVE_ETH:
-            if (device->get_active_ethernet_cores(true).empty()) {
-                log_info(LogTest, "Skipping this test since device has no active ethernet cores.");
+        case HalProgrammableCoreType::IDLE_ETH: {
+            bool is_active = (processor.core_type == HalProgrammableCoreType::ACTIVE_ETH);
+            auto eth_cores =
+                is_active ? device->get_active_ethernet_cores(true) : device->get_inactive_ethernet_cores();
+            if (eth_cores.empty()) {
+                log_info(LogTest, "Skipping: device has no {} ethernet cores.", is_active ? "active" : "inactive");
                 GTEST_SKIP();
             }
-            logical_core = *(device->get_active_ethernet_cores(true).begin());
+            logical_core = *eth_cores.begin();
             virtual_core = device->ethernet_core_from_logical_core(logical_core);
-            assert_kernel = CreateKernel(program_, kernel, logical_core, EthernetConfig{.noc = tt_metal::NOC::NOC_0});
-            risc = "erisc";
-            break;
-        case HalProgrammableCoreType::IDLE_ETH:
-            if (device->get_inactive_ethernet_cores().empty()) {
-                log_info(LogTest, "Skipping this test since device has no inactive ethernet cores.");
-                GTEST_SKIP();
+            EthernetConfig eth_config{.noc = tt_metal::NOC::NOC_0};
+            if (!is_active) {
+                eth_config.eth_mode = Eth::IDLE;
             }
-            logical_core = *(device->get_inactive_ethernet_cores().begin());
-            virtual_core = device->ethernet_core_from_logical_core(logical_core);
-            assert_kernel = CreateKernel(
-                program_, kernel, logical_core, EthernetConfig{.eth_mode = Eth::IDLE, .noc = tt_metal::NOC::NOC_0});
+            assert_kernel = CreateKernel(program_, kernel, logical_core, eth_config);
             risc = "erisc";
             break;
+        }
         case HalProgrammableCoreType::COUNT: TT_THROW("Unsupported programmable core type");
     }
     log_info(LogTest, "Running test on device {} core {}[{}]...", device->id(), logical_core, virtual_core);
@@ -152,7 +149,7 @@ static void RunTest(
 
     // Combine everything in one final pass
     std::string expected = fmt::format(
-        "Device {} {} core(x={:2},y={:2}) virtual(x={:2},y={:2}): {} {}. Current kernel: {}.",
+        "Device {} {} core(x={:2},y={:2}) virtual(x={:2},y={:2}): {} {} Current kernel: {}.",
         device->id(),
         core_str,
         logical_core.x,
@@ -163,11 +160,20 @@ static void RunTest(
         msg,
         kernel);
 
+    // Wait for watcher to catch the assert with timeout to avoid infinite hang
     std::string exception;
-    do {
+    constexpr auto timeout = std::chrono::milliseconds(5000);
+    auto start = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - start < timeout) {
         exception = MetalContext::instance().watcher_server()->exception_message();
-    } while (exception.empty());
-    EXPECT_EQ(expected, MetalContext::instance().watcher_server()->exception_message());
+        if (!exception.empty()) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    ASSERT_FALSE(exception.empty()) << "Timeout (" << timeout.count() << "ms) waiting for watcher exception.\n"
+                                    << "Expected assert type: " << static_cast<int>(assert_type) << " on " << risc;
+    EXPECT_EQ(expected, exception);
 }
 }
 
@@ -191,13 +197,8 @@ TEST_P(WatcherAssertTest, TestWatcherAssert) {
     uint32_t available_processors =
         hal.get_processor_types_count(core_type_index, static_cast<uint32_t>(params.processor.processor_class));
     if (params.processor.processor_type >= available_processors) {
-        log_info(
-            tt::LogTest,
-            "Test {} requires processor type {} but only {} available.",
-            params.test_name,
-            params.processor.processor_type,
-            available_processors);
-        GTEST_SKIP();
+        GTEST_SKIP() << "Test " << params.test_name << " requires processor type " << params.processor.processor_type
+                     << " but only " << available_processors << " available on this architecture";
     }
 
     if (params.processor.core_type == HalProgrammableCoreType::IDLE_ETH && !this->IsSlowDispatch()) {
@@ -206,7 +207,7 @@ TEST_P(WatcherAssertTest, TestWatcherAssert) {
     }
     // TODO: SD is only used for Quasar watcher assert tests. Remove once FD is enabled on quasar
     if (this->slow_dispatch_ && (tt::tt_metal::MetalContext::instance().hal().get_arch() != tt::ARCH::QUASAR)) {
-        GTEST_SKIP();
+        GTEST_SKIP() << "Slow dispatch watcher assert tests only run on Quasar";
     }
     this->RunTestOnDevice(
         [&params](MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
