@@ -251,7 +251,8 @@ def parse_binding_config(yaml_path: Path, mock_cluster_rank_binding: Optional[Pa
     return config
 
 
-# Environment variable prefixes that should be automatically passed through to MPI processes
+# Environment variable prefixes that should be automatically passed through to per-rank
+# MPI process environments (the explicit `-x KEY=value` path).
 ENV_PASSTHROUGH_PREFIXES = (
     "TT_",  # TT-Metal/TTNN variables
     "ARCH_",  # Architecture variables (e.g., ARCH_NAME)
@@ -261,10 +262,14 @@ ENV_PASSTHROUGH_PREFIXES = (
     "MESH_",  # Mesh config (e.g., MESH_DEVICE)
 )
 
-# Environment variables that should NOT be passed through even if they match ENV_PASSTHROUGH_PREFIXES.
-# These are either:
-# 1. Explicitly managed by tt-run and derived from rank bindings (not parent environment)
-# 2. Should only be set via rank binding env_overrides (e.g., TT_VISIBLE_DEVICES)
+# Environment variables that should never be inherited from the parent environment.
+# This blocklist is enforced on BOTH env propagation paths:
+# 1) Auto rank pass-through (`-x KEY=value`) in get_rank_environment()
+# 2) mpirun launcher environment in get_launcher_environment()
+#
+# These keys are either:
+# - Explicitly managed by tt-run and derived from rank bindings (not parent environment), or
+# - Intended to be set only via rank binding env_overrides (e.g., TT_VISIBLE_DEVICES)
 #
 # TT_VISIBLE_DEVICES: Controls which PCIe devices are visible to a process. This must be set
 # per-rank via env_overrides in rank bindings to ensure each MPI process sees only its assigned
@@ -290,6 +295,22 @@ ENV_BLOCKLIST = frozenset(
 )
 
 
+def is_auto_passthrough_env_var(key: str) -> bool:
+    """Return True when a key should be auto-passed to rank env via `-x KEY=value`.
+
+    Rank auto-pass-through uses prefix allowlisting and excludes keys managed by ENV_BLOCKLIST.
+    """
+    return key.startswith(ENV_PASSTHROUGH_PREFIXES) and key not in ENV_BLOCKLIST
+
+
+def strip_blocklisted_env_vars(source_env: Dict[str, str]) -> Dict[str, str]:
+    """Return a copy of source_env with ENV_BLOCKLIST variables removed."""
+    sanitized_env = dict(source_env)
+    for key in ENV_BLOCKLIST:
+        sanitized_env.pop(key, None)
+    return sanitized_env
+
+
 def get_rank_environment(binding: RankBinding, config: TTRunConfig) -> Dict[str, str]:
     """Get all environment variables for a specific rank.
 
@@ -307,12 +328,13 @@ def get_rank_environment(binding: RankBinding, config: TTRunConfig) -> Dict[str,
     passthrough_vars = []
     blocked_vars = []
     for key, value in os.environ.items():
-        if key.startswith(ENV_PASSTHROUGH_PREFIXES):
-            if key in ENV_BLOCKLIST:
-                blocked_vars.append(key)
-            else:
-                env[key] = value
-                passthrough_vars.append(key)
+        if not key.startswith(ENV_PASSTHROUGH_PREFIXES):
+            continue
+        if is_auto_passthrough_env_var(key):
+            env[key] = value
+            passthrough_vars.append(key)
+        else:
+            blocked_vars.append(key)
 
     if passthrough_vars:
         logger.debug(
@@ -378,6 +400,22 @@ def get_rank_environment(binding: RankBinding, config: TTRunConfig) -> Dict[str,
     env.update({k: os.path.expandvars(v) for k, v in binding.env_overrides.items()})
 
     return env
+
+
+def get_launcher_environment() -> Dict[str, str]:
+    """Build launcher environment for mpirun.
+
+    MPI launchers may inherit caller environment in addition to rank-local `-x KEY=value`.
+    Keep the caller environment broad for launcher/runtime needs, but strip ENV_BLOCKLIST
+    so managed/rank-specific keys do not leak from the parent process.
+    """
+    launcher_env = strip_blocklisted_env_vars(os.environ)
+    stripped = sorted([key for key in ENV_BLOCKLIST if key in os.environ])
+
+    if stripped:
+        logger.debug(f"{TT_RUN_PREFIX} Stripped {len(stripped)} blocklisted launcher variables: {', '.join(stripped)}")
+
+    return launcher_env
 
 
 def build_rank_environment_args(binding: RankBinding, config: TTRunConfig) -> List[str]:
@@ -611,9 +649,9 @@ def main(
 
     \b
     Environment Variables:
-        The following variables are automatically set for each rank:
+        The following variables are automatically set or passed through for each rank:
         - TT_MESH_ID: Mesh identifier
-        - TT_MESH_HOST_RANK: Host rank within the mesh
+        - TT_MESH_HOST_RANK: Host rank within the mesh (only when provided in rank bindings)
         - TT_METAL_HOME: TT-Metal installation directory
         - PYTHONPATH: Python module search path
         - LD_LIBRARY_PATH: Library search path
@@ -634,19 +672,25 @@ def main(
         This assumes the launch directory is on a shared filesystem (e.g., NFS) visible to all
         cluster nodes, which is the common setup for SLURM environments.
 
-        Additionally, all environment variables with the following prefixes are automatically
-        passed through to MPI processes:
+        Additionally, environment variables with the following prefixes are automatically
+        passed through to rank processes via explicit mpirun `-x KEY=value` arguments:
         - TT_*: TT-Metal/TTNN variables
         - ARCH_*: Architecture variables (e.g., ARCH_NAME)
         - WH_*: Wormhole-specific variables (e.g., WH_ARCH_YAML)
         - TTNN_*: TTNN-specific variables (e.g., TTNN_CONFIG_OVERRIDES)
+        - DEEPSEEK_*: DeepSeek model variables
+        - MESH_*: Mesh configuration variables
 
-        Exception: The following TT_* variables are BLOCKED from automatic pass-through because
+        Exception: The following variables are BLOCKED from parent environment inheritance because
         they are managed by tt-run or should only be set via rank binding env_overrides:
         - TT_VISIBLE_DEVICES: Must be set per-rank via env_overrides in rank bindings to ensure
           correct device visibility. Cluster descriptors and rank bindings configure this per-rank.
         - TT_MESH_ID, TT_MESH_HOST_RANK, TT_MESH_GRAPH_DESC_PATH: Derived from rank bindings/config
         - TT_RUN_ORIGINAL_CWD, TT_METAL_MOCK_CLUSTER_DESC_PATH: Set by tt-run internally
+
+        This blocklist is applied to both:
+        - Rank auto-pass-through (`-x KEY=value`)
+        - mpirun launcher environment inherited from the parent process
 
         Note: TT_METAL_HOME, TT_METAL_RUNTIME_ROOT, and TT_METAL_CACHE ARE passed through from
         the parent environment to support NFS-based distributed workloads where all MPI ranks
@@ -772,6 +816,32 @@ def main(
             logger.info(f"{TT_RUN_PREFIX}   SLURM_JOB_ID: {os.environ.get('SLURM_JOB_ID')}")
             logger.info(f"{TT_RUN_PREFIX}   SLURM_SUBMIT_DIR: {os.environ.get('SLURM_SUBMIT_DIR', '<not set>')}")
 
+        auto_rank_passthrough_vars = sorted([key for key in os.environ if is_auto_passthrough_env_var(key)])
+        blocked_prefixed_vars = sorted(
+            [key for key in os.environ if key.startswith(ENV_PASSTHROUGH_PREFIXES) and key in ENV_BLOCKLIST]
+        )
+        core_passthrough_vars = sorted(
+            [key for key in ("HOME", "USER", "PATH", "VIRTUAL_ENV", "PYTHONHOME") if os.environ.get(key)]
+        )
+        launcher_passthrough_vars = sorted(strip_blocklisted_env_vars(os.environ).keys())
+
+        logger.info(
+            f"{TT_RUN_PREFIX}   Rank auto-pass-through vars ({len(auto_rank_passthrough_vars)}): "
+            f"{', '.join(auto_rank_passthrough_vars) if auto_rank_passthrough_vars else '<none>'}"
+        )
+        logger.info(
+            f"{TT_RUN_PREFIX}   Rank blocked prefixed vars ({len(blocked_prefixed_vars)}): "
+            f"{', '.join(blocked_prefixed_vars) if blocked_prefixed_vars else '<none>'}"
+        )
+        logger.info(
+            f"{TT_RUN_PREFIX}   Rank core passthrough vars ({len(core_passthrough_vars)}): "
+            f"{', '.join(core_passthrough_vars) if core_passthrough_vars else '<none>'}"
+        )
+        logger.info(
+            f"{TT_RUN_PREFIX}   Launcher inherited vars after blocklist ({len(launcher_passthrough_vars)}): "
+            f"{', '.join(launcher_passthrough_vars)}"
+        )
+
     try:
         config = parse_binding_config(rank_binding, mock_cluster_rank_binding)
     except (ValueError, ValidationError) as e:
@@ -851,7 +921,7 @@ def main(
         logger.info(f"{TT_RUN_PREFIX} (gdb) continue")
 
     try:
-        result = subprocess.run(mpi_cmd)
+        result = subprocess.run(mpi_cmd, env=get_launcher_environment())
         sys.exit(result.returncode)
     except KeyboardInterrupt:
         # Handle Ctrl+C gracefully with proper exit code (128 + SIGINT)
