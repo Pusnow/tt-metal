@@ -142,14 +142,9 @@ class Generator(WarmupForwardMixin):
             return
         self.already_warmed_up_prefill = True
 
-        sampling_params = self._create_sampling_params(
-            can_sample_on_device,
-            non_greedy_decoding_on_device,
-            None,
-            mode="prefill",
-        )
-
         sequence_lengths_to_warmup = self.model_args[0].get_warmup_prefill_supported_seq_lens()
+
+        skip_sequence_lengths = False
 
         for model_id in range(self.data_parallel):
             # each model sees each sampling_params at least once
@@ -186,8 +181,9 @@ class Generator(WarmupForwardMixin):
                         supported_length, self.model_args[0].max_prefill_chunk_size
                     ):
                         logger.warning(
-                            "Skipping warmup for sequence lengths after: {supported_length} because they are greater than the max prefill chunk size and paged attention is disabled"
+                            f"Skipping warmup for sequence lengths after: {supported_length} because they are greater than the max prefill chunk size and paged attention is disabled"
                         )
+                        skip_sequence_lengths = True
                         break
 
                     sampling_params = self._create_sampling_params(
@@ -210,6 +206,9 @@ class Generator(WarmupForwardMixin):
                             model_id,
                             param,
                         )
+
+                if skip_sequence_lengths:
+                    break
 
     def _capture_trace_prefill(
         self,
