@@ -20,6 +20,7 @@ from models.common.llama_models import (
     sample_top_p,
 )
 from models.common.sampling.generator import format_sampling_params
+from models.common.warmup import WarmupForwardMixin
 from models.tt_transformers.tt.common import (
     Mode,
     copy_host_to_device,
@@ -109,7 +110,7 @@ def max_prefill_chunk_size_cutoff(sequence_length, max_prefill_chunk_size):
     return sequence_length > max_prefill_chunk_size
 
 
-class Generator:
+class Generator(WarmupForwardMixin):
     def __init__(self, model, model_args, mesh_device, processor=None, tokenizer=None):
         """
         Creating a LlamaVision wrapper requires only a mesh_device and model_args.
@@ -156,15 +157,17 @@ class Generator:
             if sampling_module is not None:
                 sampling_module.enable_internal_trace = enabled
 
-    def warmup_model_prefill(
-        self,
-        kv_cache,
-        enable_trace,
-        sampling_params=[None],
-    ):
+    def warmup_model_prefill(self, kv_cache, enable_trace, can_sample_on_device, non_greedy_decoding_on_device):
         if self.already_warmed_up_prefill:
             return
         self.already_warmed_up_prefill = True
+
+        sampling_params = self._create_sampling_params(
+            can_sample_on_device,
+            non_greedy_decoding_on_device,
+            None,
+            mode="prefill",
+        )
 
         sequence_lengths_to_warmup = self.model_args[0].get_warmup_prefill_supported_seq_lens()
 
@@ -200,6 +203,9 @@ class Generator:
                     )
                     break
                 for param in sampling_params:
+                    logger.info(
+                        f"Warming up prefill for sequence length: {supported_length} with sampling params: {param}"
+                    )
                     self.prefill_forward_text(
                         warmup_tokens,
                         page_table_warmup,
@@ -2100,43 +2106,6 @@ class Generator:
     ## Destructor
 
     def __del__(self):
-        # Release all captured traces to prevent nanobind memory leaks
-        # Traces must be released before closing the mesh device
-        try:
-            # Release prefill traces
-            if hasattr(self, "trace_id_prefill"):
-                for trace_key, trace_id in self.trace_id_prefill.items():
-                    if trace_id is not None:
-                        # Extract model_id from trace_key (format: "{prefill_seq_len}_{model_id}" or "{prefill_seq_len}_{model_id}_{batch_size}")
-                        parts = trace_key.split("_")
-                        model_id = int(parts[1]) if len(parts) >= 2 else 0
-                        try:
-                            ttnn.release_trace(self.model_args[model_id].mesh_device, trace_id)
-                        except Exception:
-                            pass  # Ignore errors during cleanup
-
-            # Release decode traces
-            if hasattr(self, "trace_ids_decode"):
-                for sampling_key, trace_ids_dict in self.trace_ids_decode.items():
-                    if trace_ids_dict is not None:
-                        for model_id, trace_id in trace_ids_dict.items():
-                            if trace_id is not None:
-                                try:
-                                    ttnn.release_trace(self.model_args[model_id].mesh_device, trace_id)
-                                except Exception:
-                                    pass  # Ignore errors during cleanup
-
-            # Release vision traces if present
-            if hasattr(self, "trace_ids"):
-                for model_id, trace_id in self.trace_ids.items():
-                    if trace_id is not None:
-                        try:
-                            ttnn.release_trace(self.mesh_device, trace_id)
-                        except Exception:
-                            pass  # Ignore errors during cleanup
-        except Exception:
-            pass  # Ignore any errors during trace cleanup
-
         # Workaround for issue #19052
         if self.data_parallel > 1:
             for m in self.model:
