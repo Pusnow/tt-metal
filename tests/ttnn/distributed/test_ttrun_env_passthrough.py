@@ -4,7 +4,13 @@
 
 from pathlib import Path
 
-from ttnn.distributed.ttrun import RankBinding, TTRunConfig, get_launcher_environment, get_rank_environment
+from ttnn.distributed.ttrun import (
+    RankBinding,
+    TTRunConfig,
+    build_rank_environment_args,
+    get_launcher_environment,
+    get_rank_environment,
+)
 
 
 def _build_config(tmp_path: Path, binding: RankBinding, global_env: dict | None = None) -> TTRunConfig:
@@ -66,3 +72,19 @@ def test_rank_environment_does_not_auto_passthrough_non_prefixed_vars(monkeypatc
     assert env["ARCH_NAME"] == "wormhole_b0"
     assert "GITHUB_SHA" not in env
     assert "RUNNER_OS" not in env
+
+
+def test_mpi_export_uses_name_only_for_complex_dispatch_timeout_command(monkeypatch, tmp_path):
+    command = "/opt/venv/bin/python3 /work/tools/tt-triage.py --disable-progress 1>&2"
+    monkeypatch.setenv("TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE", command)
+
+    binding = RankBinding(rank=0, mesh_id=0, mesh_host_rank=0, env_overrides={"TT_VISIBLE_DEVICES": "0,1"})
+    config = _build_config(tmp_path, binding)
+    launcher_env = get_launcher_environment()
+
+    env_args = build_rank_environment_args(binding, config, launcher_env)
+    exported_tokens = [env_args[i + 1] for i, value in enumerate(env_args) if value == "-x"]
+
+    assert "TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE" in exported_tokens
+    assert not any(token.startswith("TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE=") for token in exported_tokens)
+    assert "TT_VISIBLE_DEVICES=0,1" in exported_tokens

@@ -297,6 +297,17 @@ ENV_BLOCKLIST = frozenset(
 )
 
 
+FORCE_NAME_ONLY_MPI_EXPORT_VARS = frozenset(
+    {
+        # This value often contains spaces/redirection. Export as `-x KEY` so OpenMPI
+        # reads the exact value from launcher env instead of tokenizing KEY=value.
+        "TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE",
+    }
+)
+
+MPI_ENV_VALUE_SPECIAL_CHARS = frozenset({" ", "\t", "\n", "\r", '"', "'", "`", "$", "|", "&", ";", "<", ">", "(", ")"})
+
+
 def has_auto_passthrough_prefix(key: str) -> bool:
     """Return True when key starts with any configured pass-through prefix."""
     return any(key.startswith(prefix) for prefix in ENV_PASSTHROUGH_PREFIXES)
@@ -334,6 +345,39 @@ def get_auto_rank_passthrough_from_parent() -> tuple[Dict[str, str], List[str]]:
         else:
             blocked_prefixed_vars.append(key)
     return auto_passthrough_env, blocked_prefixed_vars
+
+
+def should_use_name_only_mpi_export(key: str, value: str, launcher_env: Dict[str, str]) -> bool:
+    """Return True when key should be exported as `-x KEY` (not `-x KEY=value`)."""
+    if key in FORCE_NAME_ONLY_MPI_EXPORT_VARS:
+        return key in launcher_env
+
+    has_special_chars = any(char in value for char in MPI_ENV_VALUE_SPECIAL_CHARS)
+    if not has_special_chars:
+        return False
+
+    # Only switch to name-only when launcher env has an identical value.
+    # This preserves rank-specific KEY=value overrides that are not present in launcher env.
+    return launcher_env.get(key) == value
+
+
+def classify_mpi_env_exports(
+    rank_env: Dict[str, str], launcher_env: Dict[str, str]
+) -> tuple[Dict[str, str], List[str], List[str]]:
+    """Split rank env into KEY=value and KEY-only MPI export groups."""
+    direct_exports: Dict[str, str] = {}
+    name_only_exports: List[str] = []
+    missing_launcher_keys: List[str] = []
+
+    for key, value in rank_env.items():
+        if should_use_name_only_mpi_export(key, value, launcher_env):
+            name_only_exports.append(key)
+            if key not in launcher_env:
+                missing_launcher_keys.append(key)
+        else:
+            direct_exports[key] = value
+
+    return direct_exports, name_only_exports, missing_launcher_keys
 
 
 def get_rank_environment(binding: RankBinding, config: TTRunConfig) -> Dict[str, str]:
@@ -434,7 +478,7 @@ def get_launcher_environment() -> Dict[str, str]:
     return launcher_env
 
 
-def build_rank_environment_args(binding: RankBinding, config: TTRunConfig) -> List[str]:
+def build_rank_environment_args(binding: RankBinding, config: TTRunConfig, launcher_env: Dict[str, str]) -> List[str]:
     """Build environment variable arguments for mpirun.
 
     Args:
@@ -446,15 +490,29 @@ def build_rank_environment_args(binding: RankBinding, config: TTRunConfig) -> Li
     """
     env_args = []
     env = get_rank_environment(binding, config)
+    direct_exports, name_only_exports, missing_launcher_keys = classify_mpi_env_exports(env, launcher_env)
 
-    for key, value in env.items():
+    for key, value in direct_exports.items():
         env_args.extend(["-x", f"{key}={value}"])
+
+    for key in name_only_exports:
+        env_args.extend(["-x", key])
+
+    if missing_launcher_keys:
+        logger.warning(
+            f"{TT_RUN_PREFIX} Requested name-only MPI export for keys missing from launcher env: "
+            f"{', '.join(sorted(missing_launcher_keys))}. Falling back may be incorrect."
+        )
 
     return env_args
 
 
 def build_mpi_command(
-    config: TTRunConfig, program: List[str], mpi_args: Optional[List[str]] = None, debug_gdbserver: bool = False
+    config: TTRunConfig,
+    program: List[str],
+    launcher_env: Dict[str, str],
+    mpi_args: Optional[List[str]] = None,
+    debug_gdbserver: bool = False,
 ) -> List[str]:
     """Build OpenMPI command with per-rank environment variables."""
     # Check if running in SLURM interactive session
@@ -494,7 +552,7 @@ def build_mpi_command(
             cmd.append(":")
 
         cmd.extend(["-np", "1"])
-        cmd.extend(build_rank_environment_args(binding, config))
+        cmd.extend(build_rank_environment_args(binding, config, launcher_env))
         program_to_run = program
         if debug_gdbserver:
             port = 20000 + binding.rank
@@ -916,10 +974,34 @@ def main(
         if verbose:
             logger.info(f"{TT_RUN_PREFIX} Using multihost MPI args: {' '.join(multihost_args)}")
 
+    launcher_env = get_launcher_environment()
+
     # Build MPI command
     mpi_cmd = build_mpi_command(
-        config, program, effective_mpi_args if effective_mpi_args else None, debug_gdbserver=debug_gdbserver
+        config,
+        program,
+        launcher_env,
+        effective_mpi_args if effective_mpi_args else None,
+        debug_gdbserver=debug_gdbserver,
     )
+
+    if verbose:
+        direct_export_vars = set()
+        name_only_export_vars = set()
+        for binding in config.rank_bindings:
+            rank_env = get_rank_environment(binding, config)
+            direct_exports, name_only_exports, _ = classify_mpi_env_exports(rank_env, launcher_env)
+            direct_export_vars.update(direct_exports.keys())
+            name_only_export_vars.update(name_only_exports)
+
+        logger.info(
+            f"{TT_RUN_PREFIX}   Rank MPI direct exports KEY=value ({len(direct_export_vars)}): "
+            f"{', '.join(sorted(direct_export_vars)) if direct_export_vars else '<none>'}"
+        )
+        logger.info(
+            f"{TT_RUN_PREFIX}   Rank MPI name-only exports KEY ({len(name_only_export_vars)}): "
+            f"{', '.join(sorted(name_only_export_vars)) if name_only_export_vars else '<none>'}"
+        )
 
     if verbose or dry_run:
         print_command(mpi_cmd)
@@ -937,7 +1019,7 @@ def main(
         logger.info(f"{TT_RUN_PREFIX} (gdb) continue")
 
     try:
-        result = subprocess.run(mpi_cmd, env=get_launcher_environment())
+        result = subprocess.run(mpi_cmd, env=launcher_env)
         sys.exit(result.returncode)
     except KeyboardInterrupt:
         # Handle Ctrl+C gracefully with proper exit code (128 + SIGINT)
