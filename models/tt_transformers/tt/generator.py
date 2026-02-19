@@ -145,6 +145,8 @@ class Generator(WarmupForwardMixin):
         sequence_lengths_to_warmup = self.model_args[0].get_warmup_prefill_supported_seq_lens()
 
         skip_sequence_lengths = False
+
+        # Sweep all sampling parameters for prefill warmup just once since it is sequence length agnostic
         sampling_parameters_sweeped = False
 
         for model_id in range(self.data_parallel):
