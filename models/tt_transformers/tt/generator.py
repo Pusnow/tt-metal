@@ -145,6 +145,7 @@ class Generator(WarmupForwardMixin):
         sequence_lengths_to_warmup = self.model_args[0].get_warmup_prefill_supported_seq_lens()
 
         skip_sequence_lengths = False
+        sampling_parameters_sweeped = False
 
         for model_id in range(self.data_parallel):
             # each model sees each sampling_params at least once
@@ -186,11 +187,14 @@ class Generator(WarmupForwardMixin):
                         skip_sequence_lengths = True
                         break
 
-                    sampling_params = self._create_sampling_params(
-                        can_sample_on_device=can_sample_on_device,
-                        non_greedy_decoding_on_device=non_greedy_decoding_on_device,
-                        batch_size=batch_size,
-                    )
+                    if not sampling_parameters_sweeped:
+                        sampling_params = self._create_sampling_params(
+                            can_sample_on_device=can_sample_on_device,
+                            non_greedy_decoding_on_device=non_greedy_decoding_on_device,
+                            batch_size=batch_size,
+                        )
+                    else:
+                        sampling_params = [None]
 
                     for param in sampling_params:
                         logger.info(
@@ -206,6 +210,8 @@ class Generator(WarmupForwardMixin):
                             model_id,
                             param,
                         )
+
+                    sampling_parameters_sweeped = True
 
                 if skip_sequence_lengths:
                     break

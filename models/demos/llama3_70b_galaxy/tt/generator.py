@@ -106,6 +106,9 @@ class Generator(WarmupForwardMixin):
             and getattr(self.model, "sampling", None) is not None
         )
 
+        # Sweep all sampling parameters for prefill warmup just once since it is sequence length agnostic
+        sampling_parameters_sweeped = False
+
         self.model.switch_mode("prefill")
         logger.info("Warming up prefill traces for all supported sequence lengths")
         supported_seqlens = (
@@ -134,11 +137,14 @@ class Generator(WarmupForwardMixin):
                 warmup_prompt_lens = torch.tensor([supported_length] * batch, dtype=torch.long)
                 warmup_empty_slots = list(range(batch))
 
-                sampling_params_list = self._create_sampling_params(
-                    can_sample_on_device=sampling_on_device_enabled,
-                    non_greedy_decoding_on_device=sampling_on_device_enabled,
-                    batch_size=batch,
-                )
+                if not sampling_parameters_sweeped:
+                    sampling_params_list = self._create_sampling_params(
+                        can_sample_on_device=sampling_on_device_enabled,
+                        non_greedy_decoding_on_device=sampling_on_device_enabled,
+                        batch_size=batch,
+                    )
+                else:
+                    sampling_params_list = [None]
 
                 for sampling_params in sampling_params_list:
                     self.prefill_forward_text(
@@ -151,6 +157,7 @@ class Generator(WarmupForwardMixin):
                         warmup_empty_slots,
                         tt_out_logits_all_users,
                     )
+                sampling_parameters_sweeped = True
 
         # trace_id_prefill dict check
         logger.info("Prefill traces warmup completed")
