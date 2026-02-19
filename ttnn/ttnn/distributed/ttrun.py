@@ -253,13 +253,15 @@ def parse_binding_config(yaml_path: Path, mock_cluster_rank_binding: Optional[Pa
 
 # Environment variable prefixes that should be automatically passed through to per-rank
 # MPI process environments (the explicit `-x KEY=value` path).
-ENV_PASSTHROUGH_PREFIXES = (
-    "TT_",  # TT-Metal/TTNN variables
-    "ARCH_",  # Architecture variables (e.g., ARCH_NAME)
-    "WH_",  # Wormhole-specific variables (e.g., WH_ARCH_YAML)
-    "TTNN_",  # TTNN-specific variables (e.g., TTNN_CONFIG_OVERRIDES)
-    "DEEPSEEK_",  # DeepSeek model vars (e.g., DEEPSEEK_V3_HF_MODEL, DEEPSEEK_V3_CACHE)
-    "MESH_",  # Mesh config (e.g., MESH_DEVICE)
+ENV_PASSTHROUGH_PREFIXES = frozenset(
+    {
+        "TT_",  # TT-Metal/TTNN variables
+        "ARCH_",  # Architecture variables (e.g., ARCH_NAME)
+        "WH_",  # Wormhole-specific variables (e.g., WH_ARCH_YAML)
+        "TTNN_",  # TTNN-specific variables (e.g., TTNN_CONFIG_OVERRIDES)
+        "DEEPSEEK_",  # DeepSeek model vars (e.g., DEEPSEEK_V3_HF_MODEL, DEEPSEEK_V3_CACHE)
+        "MESH_",  # Mesh config (e.g., MESH_DEVICE)
+    }
 )
 
 # Environment variables that should never be inherited from the parent environment.
@@ -295,12 +297,17 @@ ENV_BLOCKLIST = frozenset(
 )
 
 
+def has_auto_passthrough_prefix(key: str) -> bool:
+    """Return True when key starts with any configured pass-through prefix."""
+    return any(key.startswith(prefix) for prefix in ENV_PASSTHROUGH_PREFIXES)
+
+
 def is_auto_passthrough_env_var(key: str) -> bool:
     """Return True when a key should be auto-passed to rank env via `-x KEY=value`.
 
     Rank auto-pass-through uses prefix allowlisting and excludes keys managed by ENV_BLOCKLIST.
     """
-    return key.startswith(ENV_PASSTHROUGH_PREFIXES) and key not in ENV_BLOCKLIST
+    return has_auto_passthrough_prefix(key) and key not in ENV_BLOCKLIST
 
 
 def strip_blocklisted_env_vars(source_env: Dict[str, str]) -> Dict[str, str]:
@@ -309,6 +316,24 @@ def strip_blocklisted_env_vars(source_env: Dict[str, str]) -> Dict[str, str]:
     for key in ENV_BLOCKLIST:
         sanitized_env.pop(key, None)
     return sanitized_env
+
+
+def get_auto_rank_passthrough_from_parent() -> tuple[Dict[str, str], List[str]]:
+    """Collect parent env vars eligible for automatic rank `-x KEY=value` pass-through.
+
+    Only variables matching ENV_PASSTHROUGH_PREFIXES and not present in ENV_BLOCKLIST
+    are auto-passed to rank environments.
+    """
+    auto_passthrough_env: Dict[str, str] = {}
+    blocked_prefixed_vars: List[str] = []
+    for key, value in os.environ.items():
+        if not has_auto_passthrough_prefix(key):
+            continue
+        if is_auto_passthrough_env_var(key):
+            auto_passthrough_env[key] = value
+        else:
+            blocked_prefixed_vars.append(key)
+    return auto_passthrough_env, blocked_prefixed_vars
 
 
 def get_rank_environment(binding: RankBinding, config: TTRunConfig) -> Dict[str, str]:
@@ -324,22 +349,13 @@ def get_rank_environment(binding: RankBinding, config: TTRunConfig) -> Dict[str,
     # Start with automatic pass-through of TT-related environment variables
     # This ensures variables like ARCH_NAME, WH_ARCH_YAML, TTNN_CONFIG_OVERRIDES are propagated
     # Variables in ENV_BLOCKLIST are excluded even if they match prefixes
-    env = {}
-    passthrough_vars = []
-    blocked_vars = []
-    for key, value in os.environ.items():
-        if not key.startswith(ENV_PASSTHROUGH_PREFIXES):
-            continue
-        if is_auto_passthrough_env_var(key):
-            env[key] = value
-            passthrough_vars.append(key)
-        else:
-            blocked_vars.append(key)
+    env, blocked_vars = get_auto_rank_passthrough_from_parent()
+    passthrough_vars = sorted(env.keys())
 
     if passthrough_vars:
         logger.debug(
             f"{TT_RUN_PREFIX} Auto-propagating {len(passthrough_vars)} environment variables "
-            f"with prefixes {ENV_PASSTHROUGH_PREFIXES}: {', '.join(sorted(passthrough_vars))}"
+            f"with prefixes {ENV_PASSTHROUGH_PREFIXES}: {', '.join(passthrough_vars)}"
         )
 
     if blocked_vars:
@@ -818,7 +834,7 @@ def main(
 
         auto_rank_passthrough_vars = sorted([key for key in os.environ if is_auto_passthrough_env_var(key)])
         blocked_prefixed_vars = sorted(
-            [key for key in os.environ if key.startswith(ENV_PASSTHROUGH_PREFIXES) and key in ENV_BLOCKLIST]
+            [key for key in os.environ if has_auto_passthrough_prefix(key) and key in ENV_BLOCKLIST]
         )
         core_passthrough_vars = sorted(
             [key for key in ("HOME", "USER", "PATH", "VIRTUAL_ENV", "PYTHONHOME") if os.environ.get(key)]
