@@ -134,22 +134,24 @@ class Generator(WarmupForwardMixin):
                 warmup_prompt_lens = torch.tensor([supported_length] * batch, dtype=torch.long)
                 warmup_empty_slots = list(range(batch))
 
-                sampling_params = self._create_sampling_params(
+                sampling_params_list = self._create_sampling_params(
                     can_sample_on_device=sampling_on_device_enabled,
                     non_greedy_decoding_on_device=sampling_on_device_enabled,
                     batch_size=batch,
                 )
 
-                self.prefill_forward_text(
-                    warmup_tokens,
-                    warmup_page_table,
-                    kv_cache,
-                    warmup_prompt_lens,
-                    enable_trace,
-                    sampling_params,
-                    warmup_empty_slots,
-                    tt_out_logits_all_users,
-                )
+                for sampling_params in sampling_params_list:
+                    self.prefill_forward_text(
+                        warmup_tokens,
+                        warmup_page_table,
+                        kv_cache,
+                        warmup_prompt_lens,
+                        enable_trace,
+                        sampling_params,
+                        warmup_empty_slots,
+                        tt_out_logits_all_users,
+                    )
+
         # trace_id_prefill dict check
         logger.info("Prefill traces warmup completed")
 
