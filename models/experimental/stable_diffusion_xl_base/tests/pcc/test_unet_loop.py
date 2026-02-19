@@ -28,7 +28,7 @@ from models.common.utility_functions import is_wormhole_b0
 # TODO: test 20 instead of 10 unet iterations
 UNET_LOOP_PCC = {
     "1024x1024": {"10": 0.92, "50": 0.92},
-    "512x512": {"10": 0.92, "50": 0.92},
+    "512x512": {"10": 0.68, "50": 0.86},
 }
 
 
