@@ -7,6 +7,11 @@ import math
 import torch
 
 import ttnn
+from models.demos.deepseek_v3_b1.micro_ops.flash_mla.op import (
+    FlashMLADecode,
+    get_max_page_size_and_num_pages,
+    get_noc_max_page_size,
+)
 from models.demos.deepseek_v3_b1.unified_kernel_descriptor import (
     PerCoreRuntimeArgsDescriptor,
     UnifiedCompileTimeCoreDescriptor,
@@ -80,7 +85,6 @@ class PreSDPA:
             - qrope_output: [num_qrope_heads, 1, qrope_head_dim] after RoPE
             - sdpa_interleaved: [8, 8, 576] interleaved QNOPE/QROPE output for SDPA
         """
-        from models.demos.deepseek_v3_b1.micro_ops.flash_mla.op import FlashMLADecode
         from models.demos.deepseek_v3_b1.micro_ops.rope.op import RopeSingleCore
 
         def rmsnorm(x, gamma):
@@ -474,6 +478,13 @@ class PreSDPA:
         nope_phase2_semaphore_id = gather_noc1_receiver_semaphore_id  # ID 3
         rope_semaphore_id = mcast_data_sender_semaphore_id  # ID 0 (mcast completed before CreateQHeads)
 
+        # Semaphore IDs for MLA
+        mla_reducer_semaphore_id = 4
+        mla_output_semaphore_id = 5
+        mla_mcast_semaphore_id = 6
+        mla_ncrisc_brisc_sync_semaphore_id = 7
+        mla_receiver_ready_semaphore_id = 0  # TODO: check if this is ok
+
         # Calculate mcast data size in bytes (RMSNorm output = num_tiles * tile_size)
         mcast_data_size_bytes = num_tiles * tile_size
 
@@ -529,6 +540,16 @@ class PreSDPA:
         kv_cache_output_cb = 32  # Output CB for KV Cache Branch
         kv_cache_intermed_cb = 33  # Intermed CB for KV Cache Branch
         kv_cache_input_cb = 34  # Input CB for KV Cache Branch
+
+        # MLA parameters
+        mla_q_in_cb = 35  # Input CB for MLA
+        mla_k_in_cb = 36  # Input CB for MLA
+        mla_interm_out_cb = 37  # Intermediate output CB for MLA
+        mla_interm_ms_cb = 38  # Intermediate MS CB for MLA
+        mla_out_in_cb = 39  # Output input CB for MLA
+        mla_out_ms_cb = 40  # Output MS CB for MLA
+        mla_out_o_cb = 41  # Output O CB for MLA
+        mla_out_final_cb = 42  # Output final CB for MLA
 
         # RMSNorm2 parameters (for 1536 element input using 16x32 tiles)
         rmsnorm2_numel = 1536
@@ -1025,26 +1046,130 @@ class PreSDPA:
         ]
 
         # Flash MLA named compile-time args
+        # a lot of the setup is reused from the FlashMLADecode op
+        flash_mla_program_config = FlashMLADecode.ProgramConfig()
+        k_chunk_size = flash_mla_program_config.k_chunk_size
+        num_q_heads_per_core = 8
+        k_shape = kv_cache_tensor.padded_shape
+        kv_cache_mem_config = kv_cache_tensor.memory_config()
+        kv_shard_shape = kv_cache_mem_config.nd_shard_spec.shard_shape
+        assert kv_cache_mem_config.is_sharded(), "KV cache must be ND sharded (not interleaved)"
+        assert (
+            hasattr(kv_cache_mem_config, "nd_shard_spec") and kv_cache_mem_config.nd_shard_spec is not None
+        ), "KV cache must use ND sharding with nd_shard_spec"
+
+        # Validate k_chunk_size matches KV cache shard height
+        kv_shard_shape = kv_cache_mem_config.nd_shard_spec.shard_shape
+        kv_shard_height = kv_shard_shape[2]  # Shape is [batch, nkv, seq_len, head_dim]
+        assert kv_shard_height == k_chunk_size, (
+            f"k_chunk_size ({k_chunk_size}) must match KV cache shard height ({kv_shard_height}). "
+            f"Each KV shard should contain exactly one k_chunk."
+        )
+
+        S = k_shape[2]
+        DH = k_shape[3]
+
+        # number of Q shards
+        B = sdpa_input_grid.num_cores()  # 8 shards
+        assert QROPE_HEAD_DIM == B * num_q_heads_per_core
+
+        Q_TILE_HEIGHT = num_q_heads_per_core
+        K_TILE_HEIGHT = 32
+        TILE_WIDTH = 32
+
+        num_kv_heads = k_shape[1]
+        Bkv = k_shape[0]
+        St = S // K_TILE_HEIGHT  # K/V use standard tile height
+        DHt = DH // TILE_WIDTH
+        vDHt = QNOPE_DATA_SIZE // TILE_WIDTH
+        PNHt = num_q_heads_per_core // Q_TILE_HEIGHT  # Q uses its own tile height
+
+        Sk_chunk_t = k_chunk_size // K_TILE_HEIGHT  # K chunks use K tile height
+
+        optimized_mla_grid = flash_mla_program_config.grid
+        num_s_blocks = optimized_mla_grid.NUM_BLOCKS
+        cores_per_s_block = optimized_mla_grid.CORES_PER_BLOCK
+
+        k_tile_size = kv_cache_tensor.get_tile().get_tile_size(kv_cache_tensor.dtype)
+        print("k_tile_size: ", k_tile_size)
+        k_chunk_tiles = Sk_chunk_t * DHt
+        noc_max_page_size = get_noc_max_page_size()
+        k_page_size, k_num_pages = get_max_page_size_and_num_pages(noc_max_page_size, k_chunk_tiles, k_tile_size)
+
+        # Validate Q shards fit in one S block (max 8 Q shards)
+        assert B <= cores_per_s_block, f"Too many Q shards ({B}), max is {cores_per_s_block}"
+
+        # Calculate parallelization parameters
+        # Each batch (Q shard) gets 8 cores: 1 from each S block
+        num_cores_per_batch = num_s_blocks  # 8 cores per Q shard (seq len parallelism)
+        num_active_cores = B * num_cores_per_batch  # Total active cores
+        num_cores_per_head = num_cores_per_batch // num_kv_heads  # Cores per KV head
+        num_heads_per_core = max(1, math.ceil(num_kv_heads / num_cores_per_batch))
+
+        assert PNHt == 1, f"PNHt must be 1, got {PNHt}"
+        assert num_kv_heads == 1, f"num_kv_heads must be 1, got {num_kv_heads}"
+        assert num_heads_per_core == 1, f"num_heads_per_core must be 1, got {num_heads_per_core}"
+        assert Bkv == 1, f"Bkv must be 1, got {Bkv}"
+        print(" num reduciton ", optimized_mla_grid.NUM_TREE_REDUCTION_STEPS)
+
+        if fp32_dest_acc_en:
+            mla_dst_size = 8 if fp32_dest_acc_en else 16
+        else:
+            mla_dst_size = 4 if fp32_dest_acc_en else 8
+
+        assert mla_dst_size >= 8, f"mla_dst_size must be >= 8, got {mla_dst_size}"
+
+        q_tiles = PNHt * DHt
+        q_tiny_tile = ttnn.Tile((Q_TILE_HEIGHT, TILE_WIDTH))
+        q_tile_size = q_tiny_tile.get_tile_size(data_format)
+        q_chunk_size_bytes = q_tiles * q_tile_size
+
+        # Double buffer K for overlap between DRAM reads and compute.
+        # Receivers signal sender when ready (CB reserved) to ensure consistent addresses.
+        k_tiles = Sk_chunk_t * DHt * 2
+
+        out0_t = PNHt * vDHt
+        statistics_tiles = PNHt
+
+        # This gives the interleaved layout needed for parallelization
+        mla_all_cores = []
+        for batch_idx in range(B):
+            for s_block_idx in range(num_s_blocks):
+                x, y = optimized_mla_grid.get_cores(s_block_idx)[batch_idx]
+                mla_all_cores.append((x, y))
+
+        # Build core grid from all active cores
+        mla_core_grid = ttnn.CoreRangeSet(
+            [ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in mla_all_cores]
+        )
+
+        # Create core group with the same layout
+        mla_core_group = [ttnn.CoreCoord(x, y) for x, y in mla_all_cores]
+
+        # Multicast: each S block's first core (Q1) reads KV and multicasts to others in that S block
+        # Since all S blocks have 8 cores, num_mcast_dests is the same for all (7 = 8-1)
+        num_mcast_dests = cores_per_s_block - 1  # 7 receivers per S block
+
         flash_mla_brisc_named_compile_time_args = [
             ("vDHt", vDHt),
             ("Sk_chunk_t", Sk_chunk_t),
             ("num_cores_per_head", num_cores_per_head),
-            ("reducer_semaphore_id", reducer_semaphore_id),
+            ("mla_reducer_semaphore_id", mla_reducer_semaphore_id),
             ("k_chunk_size", k_chunk_size),
             ("q_tile_height", Q_TILE_HEIGHT),
             ("DHt", DHt),
             ("num_mcast_dests", num_mcast_dests),
-            ("mcast_semaphore_id", mcast_semaphore_id),
-            ("ncrisc_brisc_sync_semaphore_id", ncrisc_brisc_sync_semaphore_id),
+            ("mla_mcast_semaphore_id", mla_mcast_semaphore_id),
+            ("mla_ncrisc_brisc_sync_semaphore_id", mla_ncrisc_brisc_sync_semaphore_id),
             ("k_page_size", k_page_size),
             ("k_num_pages", k_num_pages),
-            ("num_tree_reduction_steps", grid.NUM_TREE_REDUCTION_STEPS),
-            ("receiver_ready_semaphore_id", receiver_ready_semaphore_id),
-            ("cb_k_in", cb_k_in),
-            ("cb_out_in", cb_out_in),
-            ("cb_ms_in", cb_ms_in),
-            ("cb_out_o", cb_out_o),
-            ("cb_out_ms", cb_out_ms),
+            ("num_tree_reduction_steps", optimized_mla_grid.NUM_TREE_REDUCTION_STEPS),
+            ("mla_receiver_ready_semaphore_id", mla_receiver_ready_semaphore_id),
+            ("mla_k_in_cb", mla_k_in_cb),
+            ("mla_out_in_cb", mla_out_in_cb),
+            ("mla_out_ms_cb", mla_out_ms_cb),
+            ("mla_out_o_cb", mla_out_o_cb),
+            ("mla_out_ms_cb", mla_out_ms_cb),
         ]
         flash_mla_ncrisc_named_compile_time_args = [
             ("St", St),
@@ -1054,13 +1179,13 @@ class PreSDPA:
             ("k_chunk_size", k_chunk_size),
             ("q_chunk_size_bytes", q_chunk_size_bytes),
             ("num_mcast_dests", num_mcast_dests),
-            ("mcast_semaphore_id", mcast_semaphore_id),
+            ("mla_mcast_semaphore_id", mla_mcast_semaphore_id),
             ("k_page_size", k_page_size),
             ("k_num_pages", k_num_pages),
-            ("ncrisc_brisc_sync_semaphore_id", ncrisc_brisc_sync_semaphore_id),
-            ("receiver_ready_semaphore_id", receiver_ready_semaphore_id),
-            ("cb_q_in", cb_q_in),
-            ("cb_k_in", cb_k_in),
+            ("mla_ncrisc_brisc_sync_semaphore_id", mla_ncrisc_brisc_sync_semaphore_id),
+            ("mla_receiver_ready_semaphore_id", mla_receiver_ready_semaphore_id),
+            ("mla_q_in_cb", mla_q_in_cb),
+            ("mla_k_in_cb", mla_k_in_cb),
         ]
         flash_mla_trisc_named_compile_time_args = [
             ("St", St),
@@ -1072,17 +1197,17 @@ class PreSDPA:
             ("num_cores_per_head", num_cores_per_head),
             ("q_heads_parallel_factor", B),
             ("scale_fp32", float_to_uint32(scale)),
-            ("num_tree_reduction_steps", grid.NUM_TREE_REDUCTION_STEPS),
-            ("dst_size", dst_size),
-            ("cb_q_in", cb_q_in),
-            ("cb_k_in", cb_k_in),
-            ("cb_interm_out", cb_interm_out),
-            ("cb_interm_ms", cb_interm_ms),
-            ("cb_out_in", cb_out_in),
-            ("cb_ms_in", cb_ms_in),
-            ("cb_out_o", cb_out_o),
-            ("cb_out_ms", cb_out_ms),
-            ("cb_out_final", cb_out_final),
+            ("num_tree_reduction_steps", optimized_mla_grid.NUM_TREE_REDUCTION_STEPS),
+            ("dst_size", mla_dst_size),
+            ("mla_q_in_cb", mla_q_in_cb),
+            ("mla_k_in_cb", mla_k_in_cb),
+            ("mla_interm_out_cb", mla_interm_out_cb),
+            ("mla_interm_ms_cb", mla_interm_ms_cb),
+            ("mla_out_in_cb", mla_out_in_cb),
+            ("mla_out_ms_cb", mla_out_ms_cb),
+            ("mla_out_o_cb", mla_out_o_cb),
+            ("mla_out_ms_cb", mla_out_ms_cb),
+            ("mla_out_final_cb", mla_out_final_cb),
         ]
 
         # Create tile descriptor for proper tile dimensions
@@ -1531,7 +1656,7 @@ class PreSDPA:
                 # Senders write row-major data here via NOC, receiver marks pages, TRISC tilizes to output
                 # Allocated on union of sender (QNOPE/QROPE) and receiver (SDPA Input) grids
                 # so senders can use get_write_ptr to determine the L1 destination address
-                TILE_8x32 = ttnn.Tile((8, 32))
+                TILE_8x32 = ttnn.Tile((Q_TILE_HEIGHT, 32))
                 create_q_heads_interm_tile_descriptor = ttnn.TileDescriptor(TILE_8x32)
                 create_q_heads_interm_page_size = TILE_8x32.get_tile_size(data_format)  # 8*32*2 = 512 bytes
                 create_q_heads_interm_total_size = (
@@ -1692,10 +1817,89 @@ class PreSDPA:
                     core_ranges=kv_cache_update_grid,
                     format_descriptors=[kv_cache_intermed_cb_format],
                 )
+
+                # Flash MLA cb descriptors
+                flash_mla_cb_descriptors = []
+
+                q_df = data_format
+                k_df = kv_cache_tensor.dtype
+                stats_df = ttnn.bfloat16
+
+                q_tile_descriptor = ttnn.TileDescriptor(q_tiny_tile)
+                stats_tile_descriptor = ttnn.TileDescriptor(q_tiny_tile)
+                stats_tile = q_tiny_tile
+                stats_tile_size = stats_tile.get_tile_size(stats_df)
+
+                mla_intermed_output_tiles = out0_t * optimized_mla_grid.NUM_TREE_REDUCTION_STEPS
+                mla_intermed_ms_tiles = PNHt * optimized_mla_grid.NUM_TREE_REDUCTION_STEPS
+
+                # cb_k_in: K input (full tile)
+                flash_mla_cb_descriptors.append(
+                    ttnn.CBDescriptor(
+                        total_size=k_tiles * k_tile_size,
+                        core_ranges=mla_core_grid,
+                        format_descriptors=[ttnn.CBFormatDescriptor(mla_k_in_cb, k_df, k_tile_size)],
+                    )
+                )
+                # V is read directly from K buffer (strided matmul) - no separate V CB needed
+
+                if optimized_mla_grid.NUM_TREE_REDUCTION_STEPS > 0:
+                    # cb_out_in: output input (tiny tile)
+                    flash_mla_cb_descriptors.append(
+                        ttnn.CBDescriptor(
+                            total_size=intermed_output_tiles * stats_tile_size,
+                            core_ranges=mla_core_grid,
+                            format_descriptors=[
+                                ttnn.CBFormatDescriptor(mla_out_in_cb, stats_df, stats_tile_size, stats_tile_descriptor)
+                            ],
+                        )
+                    )
+
+                    # cb_ms_in: m/s stats input (m and s are packed into single tile)
+                    flash_mla_cb_descriptors.append(
+                        ttnn.CBDescriptor(
+                            total_size=intermed_ms_tiles * stats_tile_size,
+                            core_ranges=mla_core_grid,
+                            format_descriptors=[
+                                ttnn.CBFormatDescriptor(mla_out_ms_cb, stats_df, stats_tile_size, stats_tile_descriptor)
+                            ],
+                        )
+                    )
+
+                # Position tensor is now height-sharded - no CB needed, read directly from L1
+
+                # mla_out_o_cb/mla_interm_out_cb: output O (tiny tile)
+                flash_mla_cb_descriptors.append(
+                    ttnn.CBDescriptor(
+                        total_size=out0_t * stats_tile_size,
+                        core_ranges=mla_core_grid,
+                        format_descriptors=[
+                            ttnn.CBFormatDescriptor(mla_out_o_cb, stats_df, stats_tile_size, stats_tile_descriptor),
+                            ttnn.CBFormatDescriptor(
+                                mla_interm_out_cb, stats_df, stats_tile_size, stats_tile_descriptor
+                            ),
+                        ],
+                    )
+                )
+
+                # cb_out_ms/cb_interm_ms: output m/s stats (tiny tile, shared for both m and s)
+                flash_mla_cb_descriptors.append(
+                    ttnn.CBDescriptor(
+                        total_size=statistics_tiles * stats_tile_size,
+                        core_ranges=mla_core_grid,
+                        format_descriptors=[
+                            ttnn.CBFormatDescriptor(mla_out_ms_cb, stats_df, stats_tile_size, stats_tile_descriptor),
+                            ttnn.CBFormatDescriptor(mla_interm_ms_cb, stats_df, stats_tile_size, stats_tile_descriptor),
+                        ],
+                    )
+                )
+
+                # mla_out_final_cb: final sharded output
+                flash_mla_cb_descriptors.append(ttnn.cb_descriptor_from_sharded_tensor(mla_out_final_cb, output_tensor))
+
                 kv_cache_tensor_accessor_args = ttnn.TensorAccessorArgs(kv_cache_tensor_device)
                 brisc_compile_time_args = kv_cache_tensor_accessor_args.get_compile_time_args()
                 ncrisc_compile_time_args = kv_cache_tensor_accessor_args.get_compile_time_args()
-                # ========================================================================
                 # Mcast2 compile-time args (uses same grid and semaphores as first mcast)
                 # ========================================================================
                 # BRISC sender: data_size_bytes, src_num_pages, rmsnorm2_output_cb (grid/semaphores reused from mcast)

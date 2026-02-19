@@ -464,7 +464,7 @@ def test_pre_sdpa(
         ttnn.CoreCoord(0, 1), ttnn.CoreCoord(SDPA_INPUT_GRID_COLS - 1, 1 + SDPA_INPUT_GRID_ROWS - 1)
     )
     sdpa_tile = ttnn.Tile([8, 32])  # Tilize tile shape for CreateQHeads output
-    sdpa_input_output_shape = (SDPA_INPUT_NUM_CORES * HEADS_PER_ROW, COMBINED_HEAD_SIZE)  # [64, 576] total
+    sdpa_input_output_shape = (SDPA_INPUT_NUM_CORES * HEADS_PER_ROW, QNOPE_OUT_DIM)  # [64, 512] total
     sdpa_input_output_shard_shape = (HEADS_PER_ROW, COMBINED_HEAD_SIZE)  # [8, 576] per core
     sdpa_input_output_shard_spec = ttnn.ShardSpec(
         ttnn.CoreRangeSet({sdpa_input_grid}),
@@ -756,7 +756,7 @@ def test_pre_sdpa(
     logger.info("Computing golden reference...")
 
     # Golden uses unshuffled weights (sequential output: all QNOPE, then all QROPE)
-    torch_sdpa_expected, torch_kv_cache_expected = PreSDPA.golden(
+    torch_q_expected, torch_kv_cache_expected, torch_sdpa_output_expected = PreSDPA.golden(
         torch_input,
         torch_gamma,
         torch_matmul_weights,

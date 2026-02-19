@@ -428,6 +428,14 @@ class FlashMLADecode:
         print(" q shape: ", q_shape)
         print(" k shape: ", k_shape)
         print(" kv shard shape: ", kv_shard_shape)
+        print("Q tile height: ", Q_TILE_HEIGHT)
+        print("K tile height: ", K_TILE_HEIGHT)
+        print("TILE_WIDTH: ", TILE_WIDTH)
+        print("num_q_heads_per_core: ", num_q_heads_per_core)
+        print("total_q_heads: ", total_q_heads)
+        print("S: ", S)
+        print("DH: ", DH)
+        print("head_dim_v: ", head_dim_v)
 
         # B = number of Q shards (output cores), each processing num_q_heads_per_core heads
         B = total_q_heads // num_q_heads_per_core
@@ -477,6 +485,7 @@ class FlashMLADecode:
 
         # Create core group with the same layout
         core_group = [ttnn.CoreCoord(x, y) for x, y in all_cores]
+        print("core_group: ", core_group)
 
         # Multicast: each S block's first core (Q1) reads KV and multicasts to others in that S block
         # Since all S blocks have 8 cores, num_mcast_dests is the same for all (7 = 8-1)
@@ -530,6 +539,7 @@ class FlashMLADecode:
         # Tile sizes - use tile.get_tile_size(dtype) for proper sizing
         q_tile_size = q_tiny_tile.get_tile_size(q_df)
         k_tile_size = k_tile_obj.get_tile_size(k_df)
+        print("k_tile_size: ", k_tile_size)
         stats_tile_size = stats_tile.get_tile_size(stats_df)
 
         # =========================================================================
@@ -561,6 +571,7 @@ class FlashMLADecode:
         k_chunk_tiles = Sk_chunk_t * DHt
         noc_max_page_size = get_noc_max_page_size()
         k_page_size, k_num_pages = get_max_page_size_and_num_pages(noc_max_page_size, k_chunk_tiles, k_tile_size)
+        print("k_page_size: ", k_page_size)
 
         # KV cache is always ND sharded (validated above) - page-level pipelining enabled
         # Position tensor is now height-sharded with value replicated on every core
