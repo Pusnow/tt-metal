@@ -243,6 +243,7 @@ class TTPenalties(LightweightModule):
                 counts_sliced=self.output_counts,
                 mask=self.output_mask,
             )
+            ttnn.deallocate(src_tt)
 
     def update_output_tokens(self, new_tokens):
         # reshape decode token

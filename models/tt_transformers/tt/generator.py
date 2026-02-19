@@ -393,7 +393,7 @@ class Generator:
 
         all_users = [0] if use_batched_prefill else empty_slots
 
-        # Padded batch size for batched prefill - use model's max_batch_size (following Galaxy 70B approach)
+        # Padded batch size for batched prefill - use model's max_batch_size
         padded_batch = self.model_args[0].max_batch_size
 
         # For row-sharded users, use max_local_batch_size (users per row) for group_user_id
@@ -409,11 +409,13 @@ class Generator:
             group_user_id = user_id % local_batch_size if page_table is None else 0
 
             if use_batched_prefill:
-                user_id = empty_slots
+                # For batched prefill, use empty_slots as the list of user indices
+                batch_user_ids = empty_slots
                 last_token_idx = [(seq_len - 1) for seq_len in prompt_lens]
                 prefill_seq_len = prefill_seq_lens[0]
                 seq_len = prompt_lens
             else:
+                batch_user_ids = None  # Not used in non-batched path
                 seq_len = int(prompt_lens[idx])
                 num_cached_tokens = int(start_pos[idx]) if start_pos is not None else 0
                 last_token_idx = seq_len - 1
@@ -421,7 +423,7 @@ class Generator:
                 logger.info(f"Prefilling User {user_id + 1} up to {seq_len} tokens")
 
             local_kwargs = kwargs.copy()  # Avoid modifying original kwargs
-            local_kwargs["global_user_id"] = user_id
+            local_kwargs["global_user_id"] = batch_user_ids if use_batched_prefill else user_id
             sampling_enabled = (
                 sampling_on_device_requested
                 and getattr(self.model[model_id], "_supports_on_device_sampling", False)
@@ -429,7 +431,7 @@ class Generator:
             )
 
             if use_batched_prefill:
-                # Galaxy 70B approach: slot-based placement with shape [padded_batch, prefill_seq_len]
+                # Batched prefill: slot-based placement with shape [padded_batch, prefill_seq_len]
                 # Each request is placed at its corresponding slot index
                 prefill_ids = torch.zeros(padded_batch, prefill_seq_len, dtype=torch.long, device=tokens.device)
                 padded_last_token_idx = [0] * padded_batch  # dummy idx for padded slots
@@ -446,7 +448,6 @@ class Generator:
                     padded_last_token_idx[slot] = last_token_idx[local_idx]
                 last_token_idx = padded_last_token_idx
             else:
-                num_cached_tokens = int(start_pos[idx]) if start_pos is not None else 0
                 prefill_ids = torch.cat(
                     [
                         tokens[idx : idx + 1, num_cached_tokens:seq_len],
@@ -464,7 +465,7 @@ class Generator:
             )
 
             # For batched prefill: pass full page_table (function handles slot placement)
-            # For non-batched prefill: pass sliced page_table for current user (like original code)
+            # For non-batched prefill: pass sliced page_table for current user
             page_table_for_user = page_table if use_batched_prefill else page_table[idx : idx + 1]
             page_table_user = (
                 self._get_prefill_user_page_table(
@@ -474,12 +475,11 @@ class Generator:
                     trace_enabled=enable_trace_current_prompt,
                     prefill_seq_len=prefill_seq_len,
                     use_batched_prefill=use_batched_prefill,
-                    user_id=user_id,
+                    user_id=batch_user_ids if use_batched_prefill else user_id,
                 )
                 if page_table is not None
                 else None
             )
-            # Galaxy 70B approach: no page_table reordering needed since tokens are at slot positions
             model_kv_cache = kv_cache[model_id] if kv_cache is not None else None
 
             # Check if 'pixel_values' exists and index it safely
@@ -505,9 +505,7 @@ class Generator:
                 logits = self._easy_trace_prefill(
                     prefill_ids,
                     page_table=page_table_user,
-                    user_id=user_id
-                    if use_batched_prefill
-                    else group_user_id,  # Batched: empty_slots. Non-batched: 0 (matches main branch)
+                    user_id=batch_user_ids if use_batched_prefill else group_user_id,
                     last_token_idx=last_token_idx,
                     kv_cache=model_kv_cache,
                     model_id=model_id,
@@ -519,12 +517,11 @@ class Generator:
                 logits = self.prefill_forward_single_user_text(
                     prefill_ids,
                     page_table=page_table_user,
-                    user_id=user_id
-                    if use_batched_prefill
-                    else group_user_id,  # Batched: empty_slots. Non-batched: 0 (matches main branch)
+                    user_id=batch_user_ids if use_batched_prefill else group_user_id,
                     last_token_idx=last_token_idx,
                     kv_cache=model_kv_cache,
                     model_id=model_id,
+                    num_cached_tokens=0 if use_batched_prefill else num_cached_tokens,
                     batch_size=padded_batch if use_batched_prefill else 1,
                     **local_kwargs,
                 )
@@ -535,7 +532,7 @@ class Generator:
                 vocab_size = logits.shape[-1]
                 logits = ttnn.reshape(logits, [padded_batch, 1, prefill_seq_len, vocab_size])
 
-                # Galaxy 70B approach: each user's logits are at their slot index in the batch dimension
+                # Each user's logits are at their slot index in the batch dimension
                 for slot in empty_slots:
                     # Extract this user's logits from the batch dimension
                     user_logits = logits[slot : slot + 1, :, :, :]
@@ -544,8 +541,8 @@ class Generator:
                     output_tensor[slot] = self.model[model_id].process_output_prefill(
                         _logits.cpu(), last_token_idx=(last_token_idx[slot] % 32)
                     )
-                # Skip the rest of the loop for batched prefill - we processed all users inline
-                continue
+                # Batched prefill processes all users in one iteration - exit the loop
+                break
 
             # Non-batched prefill path
             if enable_trace_current_prompt:
@@ -734,7 +731,8 @@ class Generator:
                     start_pos=chunk_start,
                     page_table=page_table_user_padded,
                     chunk_page_table=chunk_page_table,
-                    batch_size=batch_size,  # Use actual batch_size
+                    last_token_idx=last_token_idx,
+                    batch_size=batch_size,
                     user_id=CHUNK_USER_ID,
                     **kwargs,
                 )
@@ -2067,35 +2065,37 @@ class Generator:
         self,
         page_table,
         kv_cache,
-        prefill_len,
+        prefill_len,  # Actual sequence length (can be a list for batched prefill)
         trace_enabled=False,
-        prefill_seq_len=None,
+        prefill_seq_len=None,  # Padded sequence length for memory allocation
         use_batched_prefill=False,
-        user_id=None,
+        user_id=None,  # List of user indices for batched prefill
     ):
         # Ensure page_table is not padded with extra blocks for paged_fill_cache to work properly
         block_size = get_block_size(kv_cache)
-        # Use prefill_seq_len when available (handles batched prefill where prefill_len may be a list)
-        seq_len_for_blocks = prefill_seq_len if prefill_seq_len is not None else prefill_len
-        num_blocks = num_blocks_in_seq(seq_len_for_blocks, block_size)
-        page_table = page_table[:, :num_blocks]
-        if trace_enabled:
-            if page_table.shape[1] < num_blocks:
+
+        if use_batched_prefill:
+            # For batched prefill, use prefill_seq_len (the padded length)
+            num_blocks = num_blocks_in_seq(prefill_seq_len, block_size)
+            page_table = page_table[:, :num_blocks]
+            if trace_enabled and page_table.shape[1] < num_blocks:
                 # If page table is too short, pad it with -1
-                # Use page_table.shape[0] to handle both single user and batched prefill cases
                 padding = torch.ones(page_table.shape[0], num_blocks - page_table.shape[1], dtype=torch.int32) * -1
                 page_table = torch.cat([page_table, padding], dim=1)
-        # Pad page table to 32 users
-        padded_page_table = torch.ones(32, page_table.shape[1], dtype=torch.int32) * -1
-        if use_batched_prefill:
+            # Pad page table to 32 users for batched prefill
+            padded_page_table = torch.ones(32, page_table.shape[1], dtype=torch.int32) * -1
             assert user_id is not None
             for i, user in enumerate(user_id):
                 padded_page_table[user, :] = page_table[i, :]
+            return padded_page_table
         else:
-            # Non-batched path: always put page table at slot 0 (matches main branch behavior)
-            # The model will be called with user_id=0 (group_user_id)
-            padded_page_table[0, :] = page_table[0, :]
-        return padded_page_table
+            # Non-batched path: return unpadded page table (original behavior)
+            num_blocks = num_blocks_in_seq(prefill_seq_len if trace_enabled else prefill_len, block_size)
+            if trace_enabled and page_table.shape[1] < num_blocks:
+                # If page table is too short, pad it with -1
+                padding = torch.ones(1, num_blocks - page_table.shape[1], dtype=torch.int32) * -1
+                page_table = torch.cat([page_table, padding], dim=1)
+            return page_table[:, :num_blocks]
 
     ## Destructor
 
