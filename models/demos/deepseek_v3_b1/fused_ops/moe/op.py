@@ -254,16 +254,17 @@ class MoeRoutedExpertOp:
         device,
         weights_tensor,
         output_tensor,
-        working_buf_tensor,
-        core_ranges,
-        cb_in1_index,
-        cb_out_index,
-        fp32_dest_acc_en,
-        num_subblocks_k,
+        working_buf_tensor=None,
+        core_ranges=None,
+        cb_in1_index=None,
+        cb_out_index=None,
+        fp32_dest_acc_en=True,
+        num_subblocks_k=4,
     ):
         """
         Set up parameters and CB descriptors for a DRAM streaming matmul operation.
-        Uses a tensor-backed working buffer for the weights CB.
+        When working_buf_tensor is None, CB in1 descriptor and buf_addr are deferred
+        to the overlap function (backed by SDPA buffer instead).
         """
         weights_tile = weights_tensor.get_tile()
         weights_shard_shape = weights_tensor.memory_config().shard_spec.shape
@@ -278,8 +279,14 @@ class MoeRoutedExpertOp:
         in1_page_size, in1_num_pages = MoeOp.get_max_page_size_and_num_pages(device, subblock_k, weights_tile_size)
         in1_block_size_bytes = subblock_k * weights_tile_size
 
-        # CB in1: tensor-backed weights working buffer
-        cb_in1_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_in1_index, working_buf_tensor)
+        num_buffers = 3
+        in1_total_size = num_buffers * in1_block_size_bytes
+
+        cb_in1_descriptor = None
+        in1_buf_addr = 0
+        if working_buf_tensor is not None:
+            cb_in1_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_in1_index, working_buf_tensor)
+            in1_buf_addr = working_buf_tensor.buffer_address()
 
         # CB out: tensor-backed output
         cb_out_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_out_index, output_tensor)
@@ -305,11 +312,14 @@ class MoeRoutedExpertOp:
             "in1_page_size": in1_page_size,
             "in1_num_pages": in1_num_pages,
             "in1_block_size_bytes": in1_block_size_bytes,
+            "in1_total_size": in1_total_size,
             "out_num_tiles": per_core_n,
             "in1_tensor_addr": weights_tensor.buffer_address(),
-            "in1_buf_addr": working_buf_tensor.buffer_address(),
+            "in1_buf_addr": in1_buf_addr,
             "cb_in1_descriptor": cb_in1_descriptor,
             "cb_out_descriptor": cb_out_descriptor,
+            "weights_dtype": weights_tensor.dtype,
+            "weights_tile": weights_tile,
         }
 
     @staticmethod
@@ -324,10 +334,11 @@ class MoeRoutedExpertOp:
         cb_scalar_index,
         cb_scalar_src_index,
         scalar_src_tensor,
-        scalar_buf_tensor,
+        scalar_buf_tensor=None,
     ):
         """
         Set up parameters and CB descriptors for element-wise multiply with CB aliasing and scalar multiply.
+        When scalar_buf_tensor is None, the scalar CB descriptor is deferred to the overlap function.
         """
         M = 1
         tile_width = 32
@@ -359,8 +370,10 @@ class MoeRoutedExpertOp:
         # CB for scalar source: receives mcasted scalar (tensor-backed)
         cb_scalar_src_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_scalar_src_index, scalar_src_tensor)
 
-        # CB for scalar working buffer: tensor-backed
-        cb_scalar_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_scalar_index, scalar_buf_tensor)
+        # CB for scalar working buffer (may be None if backed by SDPA buffer)
+        cb_scalar_descriptor = None
+        if scalar_buf_tensor is not None:
+            cb_scalar_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_scalar_index, scalar_buf_tensor)
 
         return {
             "mul_num_tiles": mul_num_tiles,
@@ -674,9 +687,6 @@ class MoeRoutedExpertOp:
         down_proj_output_tensor,
         fused_add_tensor,
         final_output_tensor,
-        gate_proj_in1_buf_tensor,
-        down_proj_in1_buf_tensor,
-        mul_scalar_buf_tensor,
         shared_residual_mcast_src_tensor,
         shared_residual_mcast_dst_tensor,
         rmsnorm_gamma_tensor,
@@ -934,7 +944,6 @@ class MoeRoutedExpertOp:
             device=device,
             weights_tensor=gate_proj_weights_tensor,
             output_tensor=gate_proj_output_tensor,
-            working_buf_tensor=gate_proj_in1_buf_tensor,
             core_ranges=gate_proj_core_ranges,
             cb_in1_index=gate_proj_cb_in1,
             cb_out_index=gate_proj_cb_out,
@@ -949,7 +958,6 @@ class MoeRoutedExpertOp:
             device=device,
             weights_tensor=up_proj_weights_tensor,
             output_tensor=up_proj_mm_out_tensor,
-            working_buf_tensor=gate_proj_in1_buf_tensor,  # Shares CB with gate_proj
             core_ranges=gate_proj_core_ranges,
             cb_in1_index=up_proj_cb_in1,
             cb_out_index=up_proj_cb_mm_out,
@@ -971,7 +979,6 @@ class MoeRoutedExpertOp:
             cb_scalar_index=mul_cb_scalar,
             cb_scalar_src_index=mul_cb_scalar_src,
             scalar_src_tensor=expert_scale_tensor,
-            scalar_buf_tensor=mul_scalar_buf_tensor,
         )
         mul_num_tiles = mul_params["mul_num_tiles"]
 
@@ -1023,7 +1030,6 @@ class MoeRoutedExpertOp:
             device=device,
             weights_tensor=down_proj_weights_tensor,
             output_tensor=down_proj_output_tensor,
-            working_buf_tensor=down_proj_in1_buf_tensor,
             core_ranges=gate_proj_core_ranges,
             cb_in1_index=down_proj_cb_in1,
             cb_out_index=down_proj_cb_out,
@@ -2835,6 +2841,275 @@ class MoeOp:
             explicit_expert_scale=explicit_expert_scale,
         )
 
+    # Starting address offset within sdpa_kv_cache_buffer for MOE CBs.
+    # Post-SDPA CBs occupy offsets [0, 45504); MOE CBs start immediately after.
+    @staticmethod
+    def _overlap_cbs_with_sdpa_buffer(routed_ctx, shared_ctx, sdpa_kv_cache_buffer, sdpa_out_interm_buffer):
+        """
+        Override working-buffer CB descriptors to overlap with SDPA buffers.
+
+        Packs all routed-expert and shared-expert intermediate CBs into
+        sdpa_kv_cache_buffer (156,672 B) starting at offset 0, including the
+        DRAM matmul in1 CBs (9/18 shared at the same offset). CBs 26, 30, 31
+        overflow into sdpa_out_interm_buffer (43,520 B). Aliased CBs (13→12,
+        14→11, 22→19, 18→9) share offsets with their source CB.
+        """
+        kv_buf = sdpa_kv_cache_buffer
+        kv_addr = kv_buf.buffer_address()
+        kv_offset = 0
+
+        out_buf = sdpa_out_interm_buffer
+        out_addr = out_buf.buffer_address()
+        out_offset = 0
+
+        def _overlap_kv(cb_id, original):
+            nonlocal kv_offset
+            desc = ttnn.cb_descriptor_from_sharded_tensor(
+                cb_id,
+                kv_buf,
+                address_offset=kv_offset,
+                total_size=original.total_size,
+            )
+            desc.format_descriptors = original.format_descriptors
+            kv_offset += original.total_size
+            return desc
+
+        def _overlap_kv_at(cb_id, original, fixed_offset):
+            desc = ttnn.cb_descriptor_from_sharded_tensor(
+                cb_id,
+                kv_buf,
+                address_offset=fixed_offset,
+                total_size=original.total_size,
+            )
+            desc.format_descriptors = original.format_descriptors
+            return desc
+
+        def _overlap_out(cb_id, original):
+            nonlocal out_offset
+            desc = ttnn.cb_descriptor_from_sharded_tensor(
+                cb_id,
+                out_buf,
+                address_offset=out_offset,
+                total_size=original.total_size,
+            )
+            desc.format_descriptors = original.format_descriptors
+            out_offset += original.total_size
+            return desc
+
+        # ── Routed Expert CBs → sdpa_kv_cache_buffer ──
+
+        # CB 0: rmsnorm_output
+        routed_ctx.rmsnorm_output_cb_descriptor = _overlap_kv(
+            routed_ctx.rmsnorm_output_cb, routed_ctx.rmsnorm_output_cb_descriptor
+        )
+
+        # CB 1: gate_mm_input (mcast dst)
+        routed_ctx.gate_mm_input_cb_descriptor = _overlap_kv(
+            routed_ctx.gate_mm_input_cb, routed_ctx.gate_mm_input_cb_descriptor
+        )
+
+        # CB 3: gate_mm_output
+        routed_ctx.gate_mm_params["output_cb_descriptor"] = _overlap_kv(
+            routed_ctx.gate_mm_output_cb, routed_ctx.gate_mm_params["output_cb_descriptor"]
+        )
+
+        # CB 4: gate_input (gate_mm gather dst)
+        cb4_offset = kv_offset
+        routed_ctx.gate_params["input_cb_descriptor"] = _overlap_kv(
+            routed_ctx.gate_input_cb, routed_ctx.gate_params["input_cb_descriptor"]
+        )
+        routed_ctx.gate_mm_gather_params["receiver_data_addr"] = kv_addr + cb4_offset
+
+        # CB 10: expert_index (index mcast dst)
+        routed_ctx.gate_proj_cb_index_descriptor = _overlap_kv(
+            routed_ctx.gate_proj_cb_index, routed_ctx.gate_proj_cb_index_descriptor
+        )
+
+        # CB 11: gate_proj_output (aliases CB 14)
+        cb11_offset = kv_offset
+        routed_ctx.gate_proj_params["cb_out_descriptor"] = _overlap_kv(
+            routed_ctx.gate_proj_cb_out, routed_ctx.gate_proj_params["cb_out_descriptor"]
+        )
+
+        # CB 12: up_proj_mm_out (aliases CB 13)
+        cb12_offset = kv_offset
+        routed_ctx.up_proj_params["cb_out_descriptor"] = _overlap_kv(
+            routed_ctx.up_proj_cb_mm_out, routed_ctx.up_proj_params["cb_out_descriptor"]
+        )
+
+        # CB 15: mul_out (fused output)
+        routed_ctx.mul_params["cb_out_descriptor"] = _overlap_kv(
+            routed_ctx.mul_cb_out, routed_ctx.mul_params["cb_out_descriptor"]
+        )
+
+        # CB 16: down_proj_gather_dst (gather dst)
+        cb16_offset = kv_offset
+        routed_ctx.down_proj_gather_params["dst_cb_descriptor"] = _overlap_kv(
+            routed_ctx.down_proj_gather_dst_cb, routed_ctx.down_proj_gather_params["dst_cb_descriptor"]
+        )
+        routed_ctx.down_proj_gather_params["receiver_data_addr"] = kv_addr + cb16_offset
+
+        # CB 17: down_proj_mcast_dst (mcast dst)
+        routed_ctx.down_proj_mcast_params["dst_cb_descriptor"] = _overlap_kv(
+            routed_ctx.down_proj_mcast_dst_cb, routed_ctx.down_proj_mcast_params["dst_cb_descriptor"]
+        )
+
+        # CB 19: down_proj_output (aliases CB 22)
+        cb19_offset = kv_offset
+        routed_ctx.down_proj_params["cb_out_descriptor"] = _overlap_kv(
+            routed_ctx.down_proj_cb_out, routed_ctx.down_proj_params["cb_out_descriptor"]
+        )
+
+        # CB 20: expert_scale (scale mcast dst)
+        routed_ctx.mul_params["cb_scalar_src_descriptor"] = _overlap_kv(
+            routed_ctx.mul_cb_scalar_src, routed_ctx.mul_params["cb_scalar_src_descriptor"]
+        )
+
+        # CB 21: scalar working buffer
+        TILE_16x16 = ttnn.Tile((16, 16))
+        tile_16x16_size = TILE_16x16.get_tile_size(ttnn.bfloat16)
+        tile_16x16_desc = ttnn.TileDescriptor(TILE_16x16)
+        scalar_total_size = tile_16x16_size  # 512 B (single 16x16 tile)
+        cb21_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            routed_ctx.mul_cb_scalar,
+            kv_buf,
+            address_offset=kv_offset,
+            total_size=scalar_total_size,
+        )
+        cb21_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=routed_ctx.mul_cb_scalar,
+            data_format=ttnn.bfloat16,
+            page_size=tile_16x16_size,
+            tile=tile_16x16_desc,
+        )
+        cb21_desc.format_descriptors = [cb21_fmt]
+        routed_ctx.mul_params["cb_scalar_descriptor"] = cb21_desc
+        kv_offset += scalar_total_size
+
+        # CB 23: add_cb_in1 (shared expert output mcast dst)
+        routed_ctx.add_params["cb_in1_descriptor"] = _overlap_kv(
+            routed_ctx.add_cb_in1, routed_ctx.add_params["cb_in1_descriptor"]
+        )
+
+        # ── CB 9/18: DRAM matmul in1 (gate/up_proj and down_proj share same offset) ──
+        gate_proj_params = routed_ctx.gate_proj_params
+        down_proj_params = routed_ctx.down_proj_params
+        cb9_total_size = gate_proj_params["in1_total_size"]
+        cb18_total_size = down_proj_params["in1_total_size"]
+        shared_in1_size = max(cb9_total_size, cb18_total_size)
+
+        cb9_offset = kv_offset
+
+        # Build CB 9 descriptor from SDPA buffer with weights format
+        cb9_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            routed_ctx.gate_proj_cb_in1,
+            kv_buf,
+            address_offset=cb9_offset,
+            total_size=cb9_total_size,
+        )
+        gate_weights_tile = gate_proj_params["weights_tile"]
+        gate_weights_tile_size = gate_weights_tile.get_tile_size(gate_proj_params["weights_dtype"])
+        cb9_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=routed_ctx.gate_proj_cb_in1,
+            data_format=gate_proj_params["weights_dtype"],
+            page_size=gate_weights_tile_size,
+            tile=ttnn.TileDescriptor(gate_weights_tile),
+        )
+        cb9_desc.format_descriptors = [cb9_fmt]
+        gate_proj_params["cb_in1_descriptor"] = cb9_desc
+        gate_proj_params["in1_buf_addr"] = kv_addr + cb9_offset
+
+        # CB 18 aliases CB 9 (same offset, different total_size)
+        cb18_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            routed_ctx.down_proj_cb_in1,
+            kv_buf,
+            address_offset=cb9_offset,
+            total_size=cb18_total_size,
+        )
+        down_weights_tile = down_proj_params["weights_tile"]
+        down_weights_tile_size = down_weights_tile.get_tile_size(down_proj_params["weights_dtype"])
+        cb18_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=routed_ctx.down_proj_cb_in1,
+            data_format=down_proj_params["weights_dtype"],
+            page_size=down_weights_tile_size,
+            tile=ttnn.TileDescriptor(down_weights_tile),
+        )
+        cb18_desc.format_descriptors = [cb18_fmt]
+        down_proj_params["cb_in1_descriptor"] = cb18_desc
+        down_proj_params["in1_buf_addr"] = kv_addr + cb9_offset
+
+        kv_offset += shared_in1_size
+
+        # ── Shared Expert CBs → sdpa_kv_cache_buffer (continued) ──
+
+        # CB 29: shared_gu_out
+        shared_ctx.gu_matmul_params["cb_out_descriptor"] = _overlap_kv(
+            shared_ctx.gu_out_cb, shared_ctx.gu_matmul_params["cb_out_descriptor"]
+        )
+
+        # CB 32: shared_intermed
+        shared_ctx.gated_reduce_params["cb_intermed_descriptor"] = _overlap_kv(
+            shared_ctx.intermed_cb, shared_ctx.gated_reduce_params["cb_intermed_descriptor"]
+        )
+
+        # CB 33: shared_mcast_src (gated reduce output / mcast src)
+        shared_ctx.gated_reduce_params["cb_out_descriptor"] = _overlap_kv(
+            shared_ctx.mcast_src_cb, shared_ctx.gated_reduce_params["cb_out_descriptor"]
+        )
+
+        # CB 34: shared_down_mcast_dst
+        shared_ctx.down_mcast_params["dst_cb_descriptor"] = _overlap_kv(
+            shared_ctx.down_mcast_dst_cb, shared_ctx.down_mcast_params["dst_cb_descriptor"]
+        )
+
+        # CB 36: shared_down_matmul_out
+        shared_ctx.down_matmul_params["output_cb_descriptor"] = _overlap_kv(
+            shared_ctx.down_matmul_params["out_cb"], shared_ctx.down_matmul_params["output_cb_descriptor"]
+        )
+
+        # CB 37: shared_residual_add_out
+        shared_ctx.residual_add_params["cb_out_descriptor"] = _overlap_kv(
+            shared_ctx.residual_add_params["out_cb"], shared_ctx.residual_add_params["cb_out_descriptor"]
+        )
+
+        # ── Aliased CBs (share offset with source) → sdpa_kv_cache_buffer ──
+
+        # CB 13: mul_cb_in0 → same memory as CB 12
+        routed_ctx.mul_params["cb_in0_descriptor"] = _overlap_kv_at(
+            routed_ctx.mul_cb_in0, routed_ctx.mul_params["cb_in0_descriptor"], cb12_offset
+        )
+
+        # CB 14: mul_cb_in1 → same memory as CB 11
+        routed_ctx.mul_params["cb_in1_descriptor"] = _overlap_kv_at(
+            routed_ctx.mul_cb_in1, routed_ctx.mul_params["cb_in1_descriptor"], cb11_offset
+        )
+
+        # CB 22: add_cb_in0 → same memory as CB 19
+        routed_ctx.add_params["cb_in0_descriptor"] = _overlap_kv_at(
+            routed_ctx.add_cb_in0, routed_ctx.add_params["cb_in0_descriptor"], cb19_offset
+        )
+
+        # ── CBs → sdpa_out_interm_buffer ──
+
+        # CB 26: residual_mcast_dst
+        routed_ctx.residual_mcast_params["dst_cb_descriptor"] = _overlap_out(
+            routed_ctx.residual_mcast_dst_cb, routed_ctx.residual_mcast_params["dst_cb_descriptor"]
+        )
+
+        # CB 30: shared_group1 (ag gather dst)
+        cb30_offset = out_offset
+        shared_ctx.gated_reduce_params["cb_group1_descriptor"] = _overlap_out(
+            shared_ctx.group1_cb, shared_ctx.gated_reduce_params["cb_group1_descriptor"]
+        )
+        shared_ctx.ag_receiver_data_addr = out_addr + cb30_offset
+
+        # CB 31: shared_group2 (bg gather dst)
+        cb31_offset = out_offset
+        shared_ctx.gated_reduce_params["cb_group2_descriptor"] = _overlap_out(
+            shared_ctx.group2_cb, shared_ctx.gated_reduce_params["cb_group2_descriptor"]
+        )
+        shared_ctx.bg_receiver_data_addr = out_addr + cb31_offset
+
     @staticmethod
     def op(
         input_tensor,
@@ -2859,9 +3134,6 @@ class MoeOp:
         down_proj_output_tensor,
         fused_add_tensor,
         final_output_tensor,
-        gate_proj_in1_buf_tensor,
-        down_proj_in1_buf_tensor,
-        mul_scalar_buf_tensor,
         # RMSNorm gamma weights (sender core)
         rmsnorm_gamma_tensor,
         # Shared expert tensors
@@ -2883,6 +3155,8 @@ class MoeOp:
         shared_n_parallel,
         epsilon=1e-6,
         use_hardcoded_expert_index=False,
+        sdpa_kv_cache_buffer=None,
+        sdpa_out_interm_buffer=None,
         num_iterations=1,
         # ReduceToOne parameters
         reduce_intermediate_tensors: Optional[list] = None,
@@ -2929,9 +3203,6 @@ class MoeOp:
             down_proj_output_tensor,
             fused_add_tensor,
             final_output_tensor,
-            gate_proj_in1_buf_tensor,
-            down_proj_in1_buf_tensor,
-            mul_scalar_buf_tensor,
             shared_residual_mcast_src_tensor=shared_residual_mcast_src_tensor,
             shared_residual_mcast_dst_tensor=shared_residual_mcast_dst_tensor,
             rmsnorm_gamma_tensor=rmsnorm_gamma_tensor,
@@ -2995,6 +3266,16 @@ class MoeOp:
             output_mcast_sender_semaphore_id=MoeOp.MCAST_SENDER_SEM,
             output_mcast_receiver_semaphore_id=MoeOp.SHARED_OUTPUT_MCAST_RECEIVER_SEM,
         )
+
+        # ==================================================================
+        # Overlap working-buffer CBs with SDPA buffers
+        # ==================================================================
+        if sdpa_kv_cache_buffer is not None and sdpa_out_interm_buffer is not None:
+            sdpa_kv_cache_buffer_device = ttnn.get_device_tensors(sdpa_kv_cache_buffer)[0]
+            sdpa_out_interm_buffer_device = ttnn.get_device_tensors(sdpa_out_interm_buffer)[0]
+            MoeOp._overlap_cbs_with_sdpa_buffer(
+                routed_ctx, shared_ctx, sdpa_kv_cache_buffer_device, sdpa_out_interm_buffer_device
+            )
 
         # ==================================================================
         # Build CB descriptors (routed + shared)
@@ -3065,49 +3346,22 @@ class MoeOp:
         # IO tensors
         # ==================================================================
         io_tensors = [
-            input_tensor,
-            mcast_output_tensor,
             gate_mm_weights_tensor,
-            gate_mm_output_tensor,
-            gate_input_tensor,
             gate_bias_tensor,
             gate_indices_tensor,
             gate_output_scores_tensor,
             gate_output_indices_tensor,
-            expert_index_tensor,
             gate_proj_weights_tensor,
-            gate_proj_output_tensor,
             up_proj_weights_tensor,
-            up_proj_mm_out_tensor,
-            fused_output_tensor,
-            expert_scale_tensor,
-            down_proj_gather_output_tensor,
-            down_proj_mcast_output_tensor,
             down_proj_weights_tensor,
-            down_proj_output_tensor,
-            fused_add_tensor,
             final_output_tensor,
-            # Tensor-backed working buffers
-            gate_proj_in1_buf_tensor,
-            down_proj_in1_buf_tensor,
-            mul_scalar_buf_tensor,
-            # RMSNorm gamma weights (sender core)
             rmsnorm_gamma_tensor,
-            # Shared expert tensors
             shared_residual_mcast_src_tensor,
             shared_gate_up_weights_tensor,
-            shared_ag_gather_dst_tensor,
-            shared_bg_gather_dst_tensor,
-            shared_residual_mcast_dst_tensor,
-            shared_down_mcast_dst_tensor,
             shared_down_weights_tensor,
             shared_output_tensor,
-            # Shared expert tensor-backed CB tensors
-            shared_gu_out_tensor,
-            shared_intermed_tensor,
-            shared_down_mcast_src_tensor,
-            shared_down_matmul_out_tensor,
-            shared_residual_add_out_tensor,
+            sdpa_kv_cache_buffer,
+            sdpa_out_interm_buffer,
         ]
 
         # ==================================================================

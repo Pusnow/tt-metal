@@ -856,54 +856,6 @@ def create_routed_expert_tensors(device, use_hardcoded_expert_index, mesh_mapper
         **from_torch_kwargs,
     )
 
-    # ── Tensor-backed working buffers for DRAM matmul CBs ──
-    def _create_matmul_working_buf(dev, weights_tensor, core_ranges, num_cores, num_subblocks_k):
-        """Create a tensor-backed working buffer for DRAM streaming matmul."""
-        w_tile = weights_tensor.get_tile()
-        w_shard = weights_tensor.memory_config().shard_spec.shape
-        Kt = w_shard[0] // w_tile.tile_shape[0]
-        subblock_k = Kt // num_subblocks_k
-        num_in1_buffers = 3
-        in1_CB_tiles = subblock_k * num_in1_buffers
-        tile_h = w_tile.tile_shape[0]
-        tile_w = w_tile.tile_shape[1]
-        shard_h = in1_CB_tiles * tile_h
-        shard_w = tile_w
-        shard_spec = ttnn.ShardSpec(core_ranges, (shard_h, shard_w), ttnn.ShardOrientation.ROW_MAJOR)
-        mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, shard_spec)
-        buf_tensor = ttnn.from_torch(
-            torch.zeros(shard_h, shard_w * num_cores, dtype=torch.bfloat16),
-            dtype=weights_tensor.dtype,
-            layout=ttnn.TILE_LAYOUT,
-            device=dev,
-            memory_config=mem_config,
-            tile=w_tile,
-            **from_torch_kwargs,
-        )
-        return buf_tensor
-
-    # gate_proj and up_proj share the same working buffer (identical shape, sequential execution)
-    gate_up_proj_in1_buf_tensor = _create_matmul_working_buf(
-        device, gate_proj_weights, gate_proj_core_ranges, num_gate_proj_cores, num_subblocks_k=4
-    )
-    down_proj_in1_buf_tensor = _create_matmul_working_buf(
-        device, down_proj_weights, gate_proj_core_ranges, num_gate_proj_cores, num_subblocks_k=2
-    )
-
-    # Scalar working buffer (16x16 tile, bfloat16)
-    tile_16x16_buf = ttnn.Tile([16, 16])
-    scalar_shard = ttnn.ShardSpec(gate_proj_core_ranges, (16, 16), ttnn.ShardOrientation.ROW_MAJOR)
-    scalar_mem = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, scalar_shard)
-    mul_scalar_buf_tensor = ttnn.from_torch(
-        torch.zeros(16, 16 * num_gate_proj_cores, dtype=torch.bfloat16),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=scalar_mem,
-        tile=tile_16x16_buf,
-        **from_torch_kwargs,
-    )
-
     return {
         # TTNN tensors for op()
         "ttnn_rmsnorm_output": ttnn_rmsnorm_output,
@@ -932,10 +884,6 @@ def create_routed_expert_tensors(device, use_hardcoded_expert_index, mesh_mapper
         "down_proj_output": down_proj_output,
         "fused_add_tensor": fused_add_tensor,
         "final_output_tensor": final_output_tensor,
-        # Tensor-backed working buffers (gate_proj and up_proj share one buffer)
-        "gate_proj_in1_buf_tensor": gate_up_proj_in1_buf_tensor,
-        "down_proj_in1_buf_tensor": down_proj_in1_buf_tensor,
-        "mul_scalar_buf_tensor": mul_scalar_buf_tensor,
         # Keep-alive references (prevent garbage collection)
         "gate_proj_expert_tensors": gate_proj_expert_tensors,
         "up_proj_expert_tensors": up_proj_expert_tensors,
@@ -1000,6 +948,47 @@ def test_moe_fused(device, use_hardcoded_expert_index):
     mcast_grid = r["ttnn_mcast_output"].memory_config().shard_spec.grid
     s = create_shared_expert_tensors(device, M, K, mcast_grid)
 
+    # ── Create sdpa_kv_cache_buffer for CB memory overlap ──
+    kv_cache_shard_height = 256
+    kvpe_dim = 576
+    num_mcast_cores = len(ttnn.corerange_to_cores(mcast_grid))
+    kv_cache_shard_spec = ttnn.ShardSpec(mcast_grid, (kv_cache_shard_height, kvpe_dim), ttnn.ShardOrientation.ROW_MAJOR)
+    sdpa_kv_cache_buffer = ttnn.from_torch(
+        torch.zeros((kv_cache_shard_height * num_mcast_cores, kvpe_dim), dtype=torch.bfloat16),
+        dtype=ttnn.bfloat8_b,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, kv_cache_shard_spec
+        ),
+    )
+
+    # ── Create sdpa_out_interm_buffer for overflow CBs (26, 30, 31) ──
+    device_grid_size = device.compute_with_storage_grid_size()
+    sdpa_out_interm_shard_height = 40
+    sdpa_out_interm_shard_width = 544
+    full_device_grid = ttnn.CoreRangeSet(
+        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(device_grid_size.x - 1, device_grid_size.y - 1))}
+    )
+    num_full_cores = device_grid_size.x * device_grid_size.y
+    sdpa_out_interm_shard_spec = ttnn.ShardSpec(
+        full_device_grid,
+        (sdpa_out_interm_shard_height, sdpa_out_interm_shard_width),
+        ttnn.ShardOrientation.ROW_MAJOR,
+    )
+    sdpa_out_interm_buffer = ttnn.from_torch(
+        torch.zeros((sdpa_out_interm_shard_height * num_full_cores, sdpa_out_interm_shard_width), dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            sdpa_out_interm_shard_spec,
+        ),
+        tile=ttnn.Tile([8, 32]),
+    )
+
     num_iterations = 100
     ttnn_result_scores, ttnn_result_indices, ttnn_result_final = MoeOp.op(
         r["ttnn_rmsnorm_output"],
@@ -1024,9 +1013,6 @@ def test_moe_fused(device, use_hardcoded_expert_index):
         r["down_proj_output"],
         s["ttnn_output_mcast_dst"],
         r["final_output_tensor"],
-        r["gate_proj_in1_buf_tensor"],
-        r["down_proj_in1_buf_tensor"],
-        r["mul_scalar_buf_tensor"],
         # RMSNorm gamma weights (sender core)
         rmsnorm_gamma_tensor=r["ttnn_rmsnorm_gamma"],
         # Shared expert tensors
@@ -1047,6 +1033,8 @@ def test_moe_fused(device, use_hardcoded_expert_index):
         shared_k_parallel=s["k_parallel"],
         shared_n_parallel=s["n_parallel"],
         use_hardcoded_expert_index=use_hardcoded_expert_index,
+        sdpa_kv_cache_buffer=sdpa_kv_cache_buffer,
+        sdpa_out_interm_buffer=sdpa_out_interm_buffer,
         num_iterations=num_iterations,
     )
     ttnn.synchronize_device(device)
