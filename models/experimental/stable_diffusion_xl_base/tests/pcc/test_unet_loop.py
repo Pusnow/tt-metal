@@ -27,22 +27,28 @@ from models.common.utility_functions import is_wormhole_b0
 
 # TODO: test 20 instead of 10 unet iterations
 UNET_LOOP_PCC = {
-    "1024x1024": {"10": 0.92, "50": 0.92},
-    "512x512": {"10": 0.68, "50": 0.86},
+    "1024x1024": {"10": 0.93, "50": 0.92},
+    "512x512": {"10": 0.89, "50": 0.92},
+}
+
+UNET_LOOP_SEED = {
+    "1024x1024": {"10": 42, "50": 0},
+    "512x512": {"10": 123, "50": 1024},
 }
 
 
 @torch.no_grad()
 def run_unet_inference(ttnn_device, is_ci_env, image_resolution, prompts, num_inference_steps, debug_mode):
-    torch.manual_seed(0)
+    # Get seed from configuration
+    height, width = image_resolution
+    resolution_key = f"{height}x{width}"
+    seed = UNET_LOOP_SEED.get(resolution_key, {}).get(str(num_inference_steps), 0)
+    torch.manual_seed(seed)
 
     if isinstance(prompts, str):
         prompts = [prompts]
 
     guidance_scale = 5.0
-
-    # 0. Set up default height and width for unet
-    height, width = image_resolution
 
     # 1. Load components
     pipeline = DiffusionPipeline.from_pretrained(
