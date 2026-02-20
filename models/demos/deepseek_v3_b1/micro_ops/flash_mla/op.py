@@ -545,7 +545,8 @@ class FlashMLADecode:
         # =========================================================================
         # CB IDs - used by both CB descriptors and kernel compile-time args
         # =========================================================================
-        cb_q_in = 0  # Q input
+        cb_q_in = 0  # Q  input
+        cb_compute_in = 9  # Compute input
         cb_k_in = 1  # K/V cache input
         cb_ms_in = 2  # m/s stats input (from sender in tree reduction)
         cb_out_in = 3  # output input for tree reduction
@@ -620,14 +621,12 @@ class FlashMLADecode:
             ("Sk_chunk_t", Sk_chunk_t),
             ("num_cores_per_head", num_cores_per_head),
             ("k_chunk_size", k_chunk_size),
-            ("q_chunk_size_bytes", q_chunk_size_bytes),
             ("num_mcast_dests", num_mcast_dests),
             ("mcast_semaphore_id", mcast_semaphore_id),
             ("k_page_size", k_page_size),
             ("k_num_pages", k_num_pages),
             ("ncrisc_brisc_sync_semaphore_id", ncrisc_brisc_sync_semaphore_id),
             ("receiver_ready_semaphore_id", receiver_ready_semaphore_id),
-            ("cb_q_in", cb_q_in),
             ("cb_k_in", cb_k_in),
         ]
         # TensorAccessorArgs for K (indexed, starting at index 0)
@@ -645,15 +644,23 @@ class FlashMLADecode:
             ("num_mcast_dests", num_mcast_dests),
             ("mcast_semaphore_id", mcast_semaphore_id),
             ("ncrisc_brisc_sync_semaphore_id", ncrisc_brisc_sync_semaphore_id),
+            ("q_chunk_size_bytes", q_chunk_size_bytes),
             ("k_page_size", k_page_size),
             ("k_num_pages", k_num_pages),
             ("num_tree_reduction_steps", grid.NUM_TREE_REDUCTION_STEPS),
             ("receiver_ready_semaphore_id", receiver_ready_semaphore_id),
+            ("cb_q_in", cb_q_in),
+            ("cb_compute_in", cb_compute_in),
             ("cb_k_in", cb_k_in),
             ("cb_out_in", cb_out_in),
             ("cb_ms_in", cb_ms_in),
             ("cb_out_o", cb_out_o),
             ("cb_out_ms", cb_out_ms),
+            ("full_grid_mcast_start_x", 0),
+            ("full_grid_mcast_start_y", 0),
+            ("full_grid_mcast_end_x", device_grid.x - 1),
+            ("full_grid_mcast_end_y", device_grid.y - 1),
+            ("full_grid_mcast_num_dests", device_grid.x * device_grid.y - 1),
         ]
 
         # TRISC (compute) named compile-time args
@@ -670,6 +677,7 @@ class FlashMLADecode:
             ("num_tree_reduction_steps", grid.NUM_TREE_REDUCTION_STEPS),
             ("dst_size", dst_size),
             ("cb_q_in", cb_q_in),
+            ("cb_compute_in", cb_compute_in),
             ("cb_k_in", cb_k_in),
             ("cb_interm_out", cb_interm_out),
             ("cb_interm_ms", cb_interm_ms),
@@ -685,12 +693,18 @@ class FlashMLADecode:
         # =========================================================================
         cb_descriptors = []
 
+        print("whole grid: ", core_grid)
         # cb_q_in: Q input (tiny tile)
+        q_input_cb_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_q_in, input_tensor_q)
+        q_input_cb_descriptor.core_ranges = core_grid
+        cb_descriptors.append(q_input_cb_descriptor)
+
+        # cb_compute_in: Compute input (tiny tile)
         cb_descriptors.append(
             ttnn.CBDescriptor(
                 total_size=q_tiles * q_tile_size,
                 core_ranges=core_grid,
-                format_descriptors=[ttnn.CBFormatDescriptor(cb_q_in, q_df, q_tile_size, q_tile_descriptor)],
+                format_descriptors=[ttnn.CBFormatDescriptor(cb_compute_in, q_df, q_tile_size, q_tile_descriptor)],
             )
         )
 
@@ -778,7 +792,6 @@ class FlashMLADecode:
         # =========================================================================
         # Build per-core runtime args for each RISC
         # =========================================================================
-        q_addr = q_tensor.buffer_address()
         k_addr = kv_cache_tensor.buffer_address()
         pos_addr = cur_pos_tensor.buffer_address()
 
@@ -808,12 +821,11 @@ class FlashMLADecode:
             output_core_noc_x = output_core_physical_xs[cur_batch] if cur_batch < len(output_core_physical_xs) else 0
             output_core_noc_y = output_core_physical_ys[cur_batch] if cur_batch < len(output_core_physical_ys) else 0
 
-            # NCRISC per-core runtime args (common args: q_addr, k_addr, pos_addr)
+            # NCRISC per-core runtime args (common args: k_addr, pos_addr)
             ncrisc_per_core_args.append(
                 (
                     core,
                     [
-                        is_output_core,
                         cur_batch,
                         core_num_in_reduce,
                         is_mcast_sender,
@@ -822,8 +834,6 @@ class FlashMLADecode:
                         mcast_end_x,
                         mcast_end_y,
                         vc,
-                        output_core_noc_x,
-                        output_core_noc_y,
                     ],
                 )
             )
@@ -836,10 +846,13 @@ class FlashMLADecode:
                 cur_batch,
                 core_num_in_reduce,
                 is_mcast_sender,
+                is_output_core,
                 mcast_start_x,
                 mcast_start_y,
                 mcast_end_x,
                 mcast_end_y,
+                output_core_noc_x,
+                output_core_noc_y,
             ]
             for role_code, partner_s_block_idx, partner_x, partner_y in tree_reduction_info:
                 brisc_args.extend([role_code, partner_s_block_idx, partner_x, partner_y])
@@ -871,7 +884,7 @@ class FlashMLADecode:
             ncrisc_named_compile_time_args=ncrisc_named_compile_time_args,
             brisc_named_compile_time_args=brisc_named_compile_time_args,
             trisc_named_compile_time_args=trisc_named_compile_time_args,
-            ncrisc_common_runtime_args=[q_addr, k_addr, pos_addr],
+            ncrisc_common_runtime_args=[k_addr, pos_addr],
             brisc_common_runtime_args=[pos_addr],
             trisc_common_runtime_args=[pos_addr],
             trisc_compute_config=ttnn.ComputeConfigDescriptor(

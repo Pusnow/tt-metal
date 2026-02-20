@@ -460,27 +460,32 @@ def test_pre_sdpa(
     SDPA_INPUT_NUM_CORES = SDPA_INPUT_GRID_COLS * SDPA_INPUT_GRID_ROWS  # 8 cores
     COMBINED_HEAD_SIZE = QNOPE_OUT_DIM + QROPE_HEAD_DIM  # 512 + 64 = 576
 
-    sdpa_input_grid = ttnn.CoreRange(
-        ttnn.CoreCoord(0, 1), ttnn.CoreCoord(SDPA_INPUT_GRID_COLS - 1, 1 + SDPA_INPUT_GRID_ROWS - 1)
+    s1_cores, _ = FlashMLADecode.ProgramConfig.grid.BLOCKS[0]
+    sdpa_input_output_grid_crs = ttnn.CoreRangeSet(
+        [ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in s1_cores]
     )
+
+    # sdpa_input_grid = ttnn.CoreRange(
+    #    ttnn.CoreCoord(0, 1), ttnn.CoreCoord(SDPA_INPUT_GRID_COLS - 1, 1 + SDPA_INPUT_GRID_ROWS - 1)
+    # )
     sdpa_tile = ttnn.Tile([8, 32])  # Tilize tile shape for CreateQHeads output
-    sdpa_input_output_shape = (SDPA_INPUT_NUM_CORES * HEADS_PER_ROW, QNOPE_OUT_DIM)  # [64, 512] total
-    sdpa_input_output_shard_shape = (HEADS_PER_ROW, COMBINED_HEAD_SIZE)  # [8, 576] per core
+    sdpa_input_output_shape = (SDPA_INPUT_NUM_CORES * HEADS_PER_ROW, QNOPE_OUT_DIM)  # [64, 576] total
+    sdpa_input_output_shard_shape = (HEADS_PER_ROW, QNOPE_OUT_DIM)  # [8, 576] per core
     sdpa_input_output_shard_spec = ttnn.ShardSpec(
-        ttnn.CoreRangeSet({sdpa_input_grid}),
+        sdpa_grid_crs,
         sdpa_input_output_shard_shape,
         ttnn.ShardOrientation.ROW_MAJOR,
     )
-    sdpa_input_output_mem_config = ttnn.MemoryConfig(
+    sdpa_mem_config = ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, sdpa_input_output_shard_spec
     )
-    torch_sdpa_input_output = torch.zeros(sdpa_input_output_shape, dtype=torch.bfloat16)
-    ttnn_sdpa_input_output = ttnn.from_torch(
-        torch_sdpa_input_output,
+    torch_sdpa_output = torch.zeros(sdpa_input_output_shape, dtype=torch.bfloat16)
+    ttnn_sdpa_output = ttnn.from_torch(
+        torch_sdpa_output,
         dtype=ttnn.bfloat16,
         layout=ttnn.TILE_LAYOUT,
         device=submesh,
-        memory_config=sdpa_input_output_mem_config,
+        memory_config=sdpa_mem_config,
         tile=sdpa_tile,
         mesh_mapper=ttnn.ReplicateTensorToMesh(submesh),
     )
@@ -677,6 +682,8 @@ def test_pre_sdpa(
         f"KV cache: ND sharded, DRAM banks: {num_banks} (optimal order: {grid.OPTIMAL_DRAM_BANK_ORDER}), chunks: {num_chunks}, shard_shape: [1, 1, {program_config.k_chunk_size}, {kvpe_dim}]"
     )
 
+    print("q_core_grid", q_core_grid)
+
     ttnn_kv_cache = ttnn.from_torch(
         torch_kv_cache,
         dtype=ttnn.bfloat8_b,
@@ -756,7 +763,7 @@ def test_pre_sdpa(
     logger.info("Computing golden reference...")
 
     # Golden uses unshuffled weights (sequential output: all QNOPE, then all QROPE)
-    torch_q_expected, torch_kv_cache_expected, torch_sdpa_output_expected = PreSDPA.golden(
+    torch_sdpa_expected, torch_kv_cache_expected, torch_sdpa_output_expected = PreSDPA.golden(
         torch_input,
         torch_gamma,
         torch_matmul_weights,

@@ -133,7 +133,7 @@ class PreSDPA:
         full_kv = torch.cat([kv, k_rope], dim=-1).reshape(1, 1, 1, combined_head_dim)
 
         output = FlashMLADecode.golden(full_q, full_kv, position_ids, nope_dim, scale)
-        return full_q, full_kv
+        return full_q, full_kv, full_q
 
     @staticmethod
     def op(
@@ -1131,6 +1131,11 @@ class PreSDPA:
         out0_t = PNHt * vDHt
         statistics_tiles = PNHt
 
+        s1_cores, _ = FlashMLADecode.ProgramConfig.grid.BLOCKS[0]
+        mla_input_output_crs = ttnn.CoreRangeSet(
+            [ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in s1_cores]
+        )
+
         # This gives the interleaved layout needed for parallelization
         mla_all_cores = []
         for batch_idx in range(B):
@@ -1185,6 +1190,7 @@ class PreSDPA:
             ("mla_ncrisc_brisc_sync_semaphore_id", mla_ncrisc_brisc_sync_semaphore_id),
             ("mla_receiver_ready_semaphore_id", mla_receiver_ready_semaphore_id),
             ("mla_q_in_cb", mla_q_in_cb),
+            ("mla_compute_in_cb", mla_compute_in_cb),
             ("mla_k_in_cb", mla_k_in_cb),
         ]
         flash_mla_trisc_named_compile_time_args = [
@@ -1200,6 +1206,7 @@ class PreSDPA:
             ("num_tree_reduction_steps", optimized_mla_grid.NUM_TREE_REDUCTION_STEPS),
             ("dst_size", mla_dst_size),
             ("mla_q_in_cb", mla_q_in_cb),
+            ("mla_compute_in_cb", mla_compute_in_cb),
             ("mla_k_in_cb", mla_k_in_cb),
             ("mla_interm_out_cb", mla_interm_out_cb),
             ("mla_interm_ms_cb", mla_interm_ms_cb),
@@ -1680,8 +1687,21 @@ class PreSDPA:
 
                 # CB 16: CreateQHeads output buffer (tilized data, backed by output tensor)
                 # Only allocated on receiver cores (SDPA Input grid) - senders no longer write here
-                create_q_heads_out_cb_descriptor = ttnn.cb_descriptor_from_sharded_tensor(
-                    create_q_heads_out_cb, output_tensor_device
+                # This CB is input to SDPA, put it on all cores but only 8 cores have data
+                create_q_heads_out_tile_descriptor = ttnn.TileDescriptor(TILE_8x32)
+                create_q_heads_out_page_size = create_q_heads_interm_page_size
+                create_q_heads_out_total_size = create_q_heads_out_page_size * q_tiles
+                create_q_heads_out_cb_descriptor = ttnn.CBDescriptor(
+                    total_size=create_q_heads_out_total_size,
+                    core_ranges=mla_core_grid,
+                    format_descriptors=[
+                        ttnn.CBFormatDescriptor(
+                            create_q_heads_out_cb,
+                            data_format,
+                            create_q_heads_out_page_size,
+                            create_q_heads_out_tile_descriptor,
+                        )
+                    ],
                 )
 
                 # CB: DKV Matmul weights buffer
@@ -1833,6 +1853,16 @@ class PreSDPA:
                 mla_intermed_output_tiles = out0_t * optimized_mla_grid.NUM_TREE_REDUCTION_STEPS
                 mla_intermed_ms_tiles = PNHt * optimized_mla_grid.NUM_TREE_REDUCTION_STEPS
 
+                # Use a separate cb for create q heads output for compute to wait on, same cb as create_q_heads_out_cb but on all the compute cores
+                flash_mla_q_in_cb_descriptor = ttnn.CBDescriptor(
+                    total_size=create_q_heads_out_total_size,
+                    core_ranges=mla_core_grid,
+                    format_descriptors=[
+                        ttnn.CBFormatDescriptor(
+                            mla_q_in_cb, data_format, create_q_heads_out_page_size, create_q_heads_out_tile_descriptor
+                        )
+                    ],
+                )
                 # cb_k_in: K input (full tile)
                 flash_mla_cb_descriptors.append(
                     ttnn.CBDescriptor(
@@ -1847,7 +1877,7 @@ class PreSDPA:
                     # cb_out_in: output input (tiny tile)
                     flash_mla_cb_descriptors.append(
                         ttnn.CBDescriptor(
-                            total_size=intermed_output_tiles * stats_tile_size,
+                            total_size=mla_intermed_output_tiles * stats_tile_size,
                             core_ranges=mla_core_grid,
                             format_descriptors=[
                                 ttnn.CBFormatDescriptor(mla_out_in_cb, stats_df, stats_tile_size, stats_tile_descriptor)
@@ -1858,7 +1888,7 @@ class PreSDPA:
                     # cb_ms_in: m/s stats input (m and s are packed into single tile)
                     flash_mla_cb_descriptors.append(
                         ttnn.CBDescriptor(
-                            total_size=intermed_ms_tiles * stats_tile_size,
+                            total_size=mla_intermed_ms_tiles * stats_tile_size,
                             core_ranges=mla_core_grid,
                             format_descriptors=[
                                 ttnn.CBFormatDescriptor(mla_out_ms_cb, stats_df, stats_tile_size, stats_tile_descriptor)
@@ -1900,6 +1930,7 @@ class PreSDPA:
                 kv_cache_tensor_accessor_args = ttnn.TensorAccessorArgs(kv_cache_tensor_device)
                 brisc_compile_time_args = kv_cache_tensor_accessor_args.get_compile_time_args()
                 ncrisc_compile_time_args = kv_cache_tensor_accessor_args.get_compile_time_args()
+                # =======================================================================
                 # Mcast2 compile-time args (uses same grid and semaphores as first mcast)
                 # ========================================================================
                 # BRISC sender: data_size_bytes, src_num_pages, rmsnorm2_output_cb (grid/semaphores reused from mcast)
@@ -1943,6 +1974,32 @@ class PreSDPA:
                     initial_value=0,
                 )
 
+                flash_mla_reducer_semaphore_descriptor = ttnn.SemaphoreDescriptor(
+                    id=flash_mla_reducer_semaphore_id,
+                    core_ranges=full_device_grid,
+                    initial_value=0,
+                )
+
+                flash_mla_output_semaphore_descriptor = ttnn.SemaphoreDescriptor(
+                    id=flash_mla_output_semaphore_id,
+                    core_ranges=full_device_grid,
+                    initial_value=0,
+                )
+
+                flash_mla_mcast_semaphore_descriptor = ttnn.SemaphoreDescriptor(
+                    id=flash_mla_mcast_semaphore_id,
+                    core_ranges=full_device_grid,
+                    initial_value=0,
+                )
+                # Used for sdpa input cores to sync on q heads arrival
+                flash_mla_ncrisc_brisc_sync_semaphore_descriptor = ttnn.SemaphoreDescriptor(
+                    id=flash_mla_ncrisc_brisc_sync_semaphore_id,
+                    core_ranges=full_device_grid,
+                    initial_value=0,
+                )
+
+                k_addr = kv_cache_tensor_device.buffer_address()
+                pos_addr = position_ids_replicated_device.buffer_address()
                 # ================================================================
                 # CCL Broadcast common runtime args (computed before UnifiedKernelDescriptor)
                 # These are common to all cores since only one core participates in CCL
@@ -2206,6 +2263,10 @@ class PreSDPA:
                         mcast_receiver_semaphore_descriptor,  # ID 1
                         gather_noc0_receiver_semaphore_descriptor,  # ID 2 (reused by create_q_heads)
                         gather_noc1_receiver_semaphore_descriptor,  # ID 3
+                        flash_mla_reducer_semaphore_de,  # ID 4
+                        flash_mla_output_semaphore_descriptor,  # ID 5
+                        flash_mla_mcast_semaphore_descriptor,  # ID 6
+                        flash_mla_ncrisc_brisc_sync_semaphore_descriptor,  # ID 7
                     ],
                 )
 
