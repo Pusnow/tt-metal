@@ -592,7 +592,6 @@ FORCE_INLINE void send_next_data(
     volatile auto* pkt_header = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(src_addr);
     size_t const payload_size_bytes = pkt_header->get_payload_size_including_header();
 
-    bool busy = internal_::eth_txq_is_busy(sender_txq_id);
     channel_trimming_usage_recorder.set_sender_channel_used(sender_channel_index);
     channel_trimming_usage_recorder.update_sender_channel_packet_size(
         sender_channel_index,
@@ -605,9 +604,7 @@ FORCE_INLINE void send_next_data(
     }
 
     if constexpr (ETH_TXQ_SPIN_WAIT_SEND_NEXT_DATA) {
-        while (busy) {
-            busy = internal_::eth_txq_is_busy(sender_txq_id);
-        };
+        while (internal_::eth_txq_is_busy(sender_txq_id));
     }
     internal_::eth_send_packet_bytes_unsafe(sender_txq_id, src_addr, dest_addr, payload_size_bytes);
 
