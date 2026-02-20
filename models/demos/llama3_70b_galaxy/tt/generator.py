@@ -100,11 +100,8 @@ class Generator(WarmupForwardMixin):
         # Avoids an infinite loop
         self.prefill_traces_warmup = True
 
-        # Check if model supports on-device sampling and non-greedy decoding (same as tt_transformers)
-        sampling_on_device_enabled = (
-            getattr(self.model, "_supports_on_device_sampling", False)
-            and getattr(self.model, "sampling", None) is not None
-        )
+        # Llama70b always supports on-device sampling from metal
+        sampling_on_device_enabled = True
 
         # Sweep all sampling parameters for prefill warmup just once since it is sequence length agnostic
         sampling_parameters_sweeped = False
