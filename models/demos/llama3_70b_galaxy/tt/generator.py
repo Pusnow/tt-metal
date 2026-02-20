@@ -28,6 +28,15 @@ from models.common.sampling.sampling_params import SamplingParams
 from models.common.warmup import WarmupForwardMixin
 
 
+def get_prefill_warmup_sequence_lengths(max_seq_len: int) -> list[int]:
+    """
+    Returns powers of 2 from 128 up to max_seq_len (inclusive).
+    """
+    return ([128] if max_seq_len >= 128 else []) + [
+        2**i for i in range(10, max_seq_len.bit_length()) if 2**i <= max_seq_len
+    ]
+
+
 def get_padded_prefill_len(seq_len: int) -> int:
     """
     Get the padded prefill length for a given sequence length.
@@ -108,17 +117,18 @@ class Generator(WarmupForwardMixin):
 
         self.model.switch_mode("prefill")
         logger.info("Warming up prefill traces for all supported sequence lengths")
-        supported_seqlens = (
-            self.model.tt_ccl.support_seqlens
-        )  # caching because running prefill can switch mode to decode
-        for supported_length in supported_seqlens:
-            logger.info(f"Creating warmup tensor for sequence length: {supported_length}")
+        warmup_sequence_lengths = get_prefill_warmup_sequence_lengths(self.model.args.max_seq_len)
+        # caching because running prefill can switch mode to decode
+        for warmup_sequence_length in warmup_sequence_lengths:
+            logger.info(f"Creating warmup tensor for sequence length: {warmup_sequence_length}")
             # Capture trace for both
             for batch in (1, 32):  # TODO add proper support for batched prefill == b-32
                 # For batched prefill this needs to be *32
-                if batch == 32 and supported_length == 4096:
-                    # For batched prefill max batch sequence length is 2048 or lower (128k limit)
-                    logger.info(f"Skipping warm up step on batched prefill for sequence length {supported_length}")
+                if batch == 32 and warmup_sequence_length >= 4096:
+                    # For batched prefill max batch sequence length is 2048 or lower (128k limit), so we skip warmup for sequence lengths >= 4096
+                    logger.info(
+                        f"Skipping warm up step on batched prefill for sequence length {warmup_sequence_length}"
+                    )
                     continue
                 if batch == 32:
                     current_batch = page_table.shape[0]
@@ -130,8 +140,8 @@ class Generator(WarmupForwardMixin):
                         warmup_page_table = page_table
                 else:
                     warmup_page_table = page_table
-                warmup_tokens = torch.zeros(batch, supported_length, dtype=torch.long)
-                warmup_prompt_lens = torch.tensor([supported_length] * batch, dtype=torch.long)
+                warmup_tokens = torch.zeros(batch, warmup_sequence_length, dtype=torch.long)
+                warmup_prompt_lens = torch.tensor([warmup_sequence_length] * batch, dtype=torch.long)
                 warmup_empty_slots = list(range(batch))
 
                 if not sampling_parameters_sweeped:
@@ -145,7 +155,7 @@ class Generator(WarmupForwardMixin):
 
                 for sampling_params in sampling_params_list:
                     logger.info(
-                        f"Warming up prefill sequence length: {supported_length} with sampling params: {sampling_params}"
+                        f"Warming up prefill sequence length: {warmup_sequence_length} with sampling params: {sampling_params}"
                     )
                     self.prefill_forward_text(
                         warmup_tokens,
