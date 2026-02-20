@@ -377,6 +377,13 @@ class FlashMLADecode:
         assert device_grid.x >= 11, f"Device must have at least 11 columns, got {device_grid.x}"
         assert device_grid.y == 10, f"Device must have exactly 10 rows, got {device_grid.y}"
 
+        full_device_grid = ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(device_grid.x - 1, device_grid.y - 1))
+
+        full_grid_mcast_start_core = device.worker_core_from_logical_core(full_device_grid.start)
+        full_grid_mcast_end_core = device.worker_core_from_logical_core(full_device_grid.end)
+        full_grid_mcast_num_dests = device_grid.x * device_grid.y
+        print(full_grid_mcast_num_dests)
+
         # Compute kernel config
         math_fidelity = compute_kernel_config.math_fidelity
         math_approx_mode = compute_kernel_config.math_approx_mode
@@ -610,6 +617,7 @@ class FlashMLADecode:
         mcast_semaphore_id = 2
         ncrisc_brisc_sync_semaphore_id = 3
         receiver_ready_semaphore_id = 4
+        q_input_mcast_semaphore_id = 5
 
         # =========================================================================
         # Named compile-time args per RISC (for UnifiedKernelDescriptor)
@@ -649,6 +657,7 @@ class FlashMLADecode:
             ("k_num_pages", k_num_pages),
             ("num_tree_reduction_steps", grid.NUM_TREE_REDUCTION_STEPS),
             ("receiver_ready_semaphore_id", receiver_ready_semaphore_id),
+            ("q_input_mcast_semaphore_id", q_input_mcast_semaphore_id),
             ("cb_q_in", cb_q_in),
             ("cb_compute_in", cb_compute_in),
             ("cb_k_in", cb_k_in),
@@ -656,11 +665,11 @@ class FlashMLADecode:
             ("cb_ms_in", cb_ms_in),
             ("cb_out_o", cb_out_o),
             ("cb_out_ms", cb_out_ms),
-            ("full_grid_mcast_start_x", 0),
-            ("full_grid_mcast_start_y", 0),
-            ("full_grid_mcast_end_x", device_grid.x - 1),
-            ("full_grid_mcast_end_y", device_grid.y - 1),
-            ("full_grid_mcast_num_dests", device_grid.x * device_grid.y - 1),
+            ("full_grid_mcast_start_x", full_grid_mcast_start_core.x),
+            ("full_grid_mcast_start_y", full_grid_mcast_start_core.y),
+            ("full_grid_mcast_end_x", full_grid_mcast_end_core.x),
+            ("full_grid_mcast_end_y", full_grid_mcast_end_core.y),
+            ("full_grid_mcast_num_dests", full_grid_mcast_num_dests - 1),
         ]
 
         # TRISC (compute) named compile-time args
@@ -775,6 +784,9 @@ class FlashMLADecode:
         # =========================================================================
         # Create semaphore descriptors (matching C++ lines 724-725)
         # =========================================================================
+        full_device_grid_crs = ttnn.CoreRangeSet(
+            [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(device_grid.x - 1, device_grid.y - 1))]
+        )
         semaphore_descriptors = [
             ttnn.SemaphoreDescriptor(reducer_semaphore_id, ttnn.CoreType.WORKER, core_grid, 0),  # reducer_semaphore
             ttnn.SemaphoreDescriptor(output_semaphore_id, ttnn.CoreType.WORKER, core_grid, 0),  # output_semaphore
@@ -787,6 +799,9 @@ class FlashMLADecode:
             ttnn.SemaphoreDescriptor(
                 receiver_ready_semaphore_id, ttnn.CoreType.WORKER, core_grid, 0
             ),  # receiver_ready for double-buffer sync
+            ttnn.SemaphoreDescriptor(
+                q_input_mcast_semaphore_id, ttnn.CoreType.WORKER, core_grid, 0
+            ),  # q_input_mcast_semaphore for Q input mcast
         ]
 
         # =========================================================================

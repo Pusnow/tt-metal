@@ -482,8 +482,8 @@ class PreSDPA:
         mla_reducer_semaphore_id = 4
         mla_output_semaphore_id = 5
         mla_mcast_semaphore_id = 6
-        mla_ncrisc_brisc_sync_semaphore_id = 7
-        mla_receiver_ready_semaphore_id = 0  # TODO: check if this is ok
+        mla_q_input_mcast_semaphore_id = 7
+        mla_receiver_ready_semaphore_id = 8  # TODO: check if this is ok
 
         # Calculate mcast data size in bytes (RMSNorm output = num_tiles * tile_size)
         mcast_data_size_bytes = num_tiles * tile_size
@@ -1165,7 +1165,7 @@ class PreSDPA:
             ("DHt", DHt),
             ("num_mcast_dests", num_mcast_dests),
             ("mla_mcast_semaphore_id", mla_mcast_semaphore_id),
-            ("mla_ncrisc_brisc_sync_semaphore_id", mla_ncrisc_brisc_sync_semaphore_id),
+            ("mla_q_input_mcast_semaphore_id", mla_q_input_mcast_semaphore_id),
             ("k_page_size", k_page_size),
             ("k_num_pages", k_num_pages),
             ("num_tree_reduction_steps", optimized_mla_grid.NUM_TREE_REDUCTION_STEPS),
@@ -1187,7 +1187,7 @@ class PreSDPA:
             ("mla_mcast_semaphore_id", mla_mcast_semaphore_id),
             ("k_page_size", k_page_size),
             ("k_num_pages", k_num_pages),
-            ("mla_ncrisc_brisc_sync_semaphore_id", mla_ncrisc_brisc_sync_semaphore_id),
+            ("mla_q_input_mcast_semaphore_id", mla_q_input_mcast_semaphore_id),
             ("mla_receiver_ready_semaphore_id", mla_receiver_ready_semaphore_id),
             ("mla_q_in_cb", mla_q_in_cb),
             ("mla_compute_in_cb", mla_compute_in_cb),
@@ -1974,26 +1974,31 @@ class PreSDPA:
                     initial_value=0,
                 )
 
-                flash_mla_reducer_semaphore_descriptor = ttnn.SemaphoreDescriptor(
-                    id=flash_mla_reducer_semaphore_id,
+                mla_reducer_semaphore_descriptor = ttnn.SemaphoreDescriptor(
+                    id=mla_reducer_semaphore_id,
                     core_ranges=full_device_grid,
                     initial_value=0,
                 )
 
-                flash_mla_output_semaphore_descriptor = ttnn.SemaphoreDescriptor(
-                    id=flash_mla_output_semaphore_id,
+                mla_output_semaphore_descriptor = ttnn.SemaphoreDescriptor(
+                    id=mla_output_semaphore_id,
                     core_ranges=full_device_grid,
                     initial_value=0,
                 )
 
-                flash_mla_mcast_semaphore_descriptor = ttnn.SemaphoreDescriptor(
-                    id=flash_mla_mcast_semaphore_id,
+                mla_mcast_semaphore_descriptor = ttnn.SemaphoreDescriptor(
+                    id=mla_mcast_semaphore_id,
                     core_ranges=full_device_grid,
                     initial_value=0,
                 )
                 # Used for sdpa input cores to sync on q heads arrival
-                flash_mla_ncrisc_brisc_sync_semaphore_descriptor = ttnn.SemaphoreDescriptor(
-                    id=flash_mla_ncrisc_brisc_sync_semaphore_id,
+                mla_q_input_mcast_semaphore_descriptor = ttnn.SemaphoreDescriptor(
+                    id=mla_q_input_mcast_semaphore_id,
+                    core_ranges=full_device_grid,
+                    initial_value=0,
+                )
+                mla_receiver_ready_semaphore_descriptor = ttnn.SemaphoreDescriptor(
+                    id=mla_receiver_ready_semaphore_id,
                     core_ranges=full_device_grid,
                     initial_value=0,
                 )
@@ -2200,6 +2205,12 @@ class PreSDPA:
                         UnifiedCompileTimeCoreDescriptor(
                             named_compile_time_arg="is_krope_core",
                             core_range=krope_grid,
+                            value=1,
+                            other_value=0,
+                        ),
+                        UnifiedCompileTimeCoreDescriptor(
+                            named_compile_time_arg="is_mla_core",
+                            core_range=mla_core_grid,
                             value=1,
                             other_value=0,
                         ),

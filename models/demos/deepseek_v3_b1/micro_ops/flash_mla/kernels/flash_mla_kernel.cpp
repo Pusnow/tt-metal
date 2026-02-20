@@ -78,6 +78,7 @@ void kernel_main() {
         .k_num_pages = get_named_compile_time_arg_val("k_num_pages"),
         .num_tree_reduction_steps = num_tree_reduction_steps,
         .receiver_ready_semaphore_id = get_named_compile_time_arg_val("receiver_ready_semaphore_id"),
+        .q_input_mcast_semaphore_id = get_named_compile_time_arg_val("q_input_mcast_semaphore_id"),
         .output_core_noc_x = output_core_noc_x,
         .output_core_noc_y = output_core_noc_y,
         .cb_q_in = get_named_compile_time_arg_val("cb_q_in"),

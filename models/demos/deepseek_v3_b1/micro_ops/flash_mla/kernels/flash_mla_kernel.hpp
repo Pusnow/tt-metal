@@ -112,6 +112,7 @@ struct FlashMLADecode {
         uint32_t k_num_pages;
         uint32_t num_tree_reduction_steps;
         uint32_t receiver_ready_semaphore_id;
+        uint32_t q_input_mcast_semaphore_id;
         uint32_t output_core_noc_x;
         uint32_t output_core_noc_y;
         uint32_t cb_q_in;
@@ -305,10 +306,12 @@ struct FlashMLADecode {
 
             const uint32_t q_chunk_tiles = args.DHt;
 
-            const uint32_t ncrisc_brisc_sync_addr = get_semaphore(args.ncrisc_brisc_sync_semaphore_id);
-            volatile tt_l1_ptr uint32_t* ncrisc_brisc_sync_curr_ptr =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ncrisc_brisc_sync_addr);
-
+            //   DPRINT << "q_input_mcast_semaphore_id: " << DEC() << args.q_input_mcast_semaphore_id << ENDL();
+            const uint32_t q_input_mcast_semaphore_addr = get_semaphore(args.q_input_mcast_semaphore_id);
+            DPRINT << "q_input_mcast_semaphore_addr: " << HEX() << q_input_mcast_semaphore_addr << " " << DEC()
+                   << args.full_grid_mcast_num_dests << ENDL();
+            volatile tt_l1_ptr uint32_t* q_input_mcast_semaphore_ptr =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(q_input_mcast_semaphore_addr);
             {
                 DeviceZoneScopedN("reader-q-read");
                 uint64_t q_read_addr =
@@ -316,19 +319,21 @@ struct FlashMLADecode {
                 uint32_t q_write_ptr = get_write_ptr(args.cb_compute_in);
                 if (is_output_core) {
                     cb_wait_front(args.cb_q_in, q_chunk_tiles);
-                    DPRINT << " sending semaphore " << ENDL();
-                    // uint64_t q_input_mcast_sem_addr = get_noc_multicast_addr(
-                    //     args.full_grid_mcast_start_x, args.full_grid_mcast_start_y, args.full_grid_mcast_end_x,
-                    //     args.full_grid_mcast_end_y, ncrisc_brisc_sync_addr, MCAST_NOC);
-                    //   noc_semaphore_inc_multicast</*posted=*/true>(q_input_mcast_sem_addr, 1,
-                    //   args.full_grid_mcast_num_dests, MCAST_NOC); DPRINT << "semaphore sent " <<
-                    //   args.full_grid_mcast_num_dests << ENDL();
+                    uint64_t q_input_mcast_sem_noc_addr = get_noc_multicast_addr(
+                        args.full_grid_mcast_start_x,
+                        args.full_grid_mcast_start_y,
+                        args.full_grid_mcast_end_x,
+                        args.full_grid_mcast_end_y,
+                        q_input_mcast_semaphore_addr,
+                        MCAST_NOC);
+                    noc_semaphore_inc_multicast</*posted=*/true>(
+                        q_input_mcast_sem_noc_addr, 1, args.full_grid_mcast_num_dests, MCAST_NOC);
+                    noc_semaphore_wait_min(q_input_mcast_semaphore_ptr, 7);
                 } else {
-                    //   DPRINT  << "waiting for semaphore " << ENDL();
-                    //    noc_semaphore_wait(ncrisc_brisc_sync_curr_ptr, 1);
-                    //    DPRINT << "semaphore waited " << ENDL();
+                    noc_semaphore_wait_min(q_input_mcast_semaphore_ptr, 8);
                 }
-                // noc_semaphore_set(ncrisc_brisc_sync_curr_ptr, 0);
+                //                DPRINT << "setting semaphore to 0" << ENDL();
+                noc_semaphore_set(q_input_mcast_semaphore_ptr, 0);
 
                 cb_reserve_back(args.cb_compute_in, q_chunk_tiles);
                 noc_async_read(q_read_addr, q_write_ptr, args.q_chunk_size_bytes);
@@ -357,6 +362,9 @@ struct FlashMLADecode {
                 volatile tt_l1_ptr uint32_t* mcast_semaphore_ptr =
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mcast_semaphore_addr);
 
+                const uint32_t ncrisc_brisc_sync_addr = get_semaphore(args.ncrisc_brisc_sync_semaphore_id);
+                volatile tt_l1_ptr uint32_t* ncrisc_brisc_sync_curr_ptr =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ncrisc_brisc_sync_addr);
                 volatile tt_l1_ptr uint32_t* ncrisc_brisc_sync_next_ptr =
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ncrisc_brisc_sync_addr + 4);
                 volatile tt_l1_ptr uint32_t* k_write_curr_ptr_shared =

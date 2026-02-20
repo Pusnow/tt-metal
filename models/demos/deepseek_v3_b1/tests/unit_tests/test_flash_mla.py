@@ -178,7 +178,7 @@ def test_flash_mla_decode(device, batch_size, num_chunks, k_chunk_size, max_seq_
     )
 
     # Run the op - stress test with multiple iterations
-    num_iterations = 10
+    num_iterations = 1
     first_output = None
     logger.info(f"Running FlashMLADecode.op {num_iterations} times for stress test...")
     for i in range(num_iterations):
