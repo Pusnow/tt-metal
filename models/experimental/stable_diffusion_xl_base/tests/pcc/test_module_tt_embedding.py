@@ -13,7 +13,7 @@ from tests.ttnn.utils_for_testing import assert_with_pcc
 from models.common.utility_functions import torch_random
 
 
-@pytest.mark.parametrize("image_resolution", [(512, 512), (1024, 1024)])
+@pytest.mark.parametrize("image_resolution", [(1024, 1024), (512, 512)])
 @pytest.mark.parametrize("input_shape, module_path", [((1, 320), "time_embedding"), ((1, 2816), "add_embedding")])
 @pytest.mark.parametrize("linear_weights_dtype", [ttnn.bfloat16])
 def test_embedding(device, image_resolution, input_shape, module_path, is_ci_env, reset_seeds, linear_weights_dtype):
