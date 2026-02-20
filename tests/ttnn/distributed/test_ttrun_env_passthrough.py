@@ -51,11 +51,25 @@ def test_launcher_environment_strips_blocklisted_variables(monkeypatch):
     monkeypatch.setenv("TT_VISIBLE_DEVICES", "31")
     monkeypatch.setenv("TT_MESH_ID", "7")
     monkeypatch.setenv("TTNN_CONFIG_OVERRIDES", '{"foo": "bar"}')
+    monkeypatch.setenv("GITHUB_SHA", "deadbeef")
+    monkeypatch.setenv("RUNNER_OS", "Linux")
+    monkeypatch.setenv("ACTIONS_ORCHESTRATION_ID", "123")
+    monkeypatch.setenv("CCACHE_TEMPDIR", "/tmp/ccache")
+    monkeypatch.setenv("CI", "true")
+    monkeypatch.setenv("DEBIAN_FRONTEND", "noninteractive")
+    monkeypatch.setenv("HOSTNAME", "runner-host")
 
     launcher_env = get_launcher_environment()
 
     assert "TT_VISIBLE_DEVICES" not in launcher_env
     assert "TT_MESH_ID" not in launcher_env
+    assert "GITHUB_SHA" not in launcher_env
+    assert "RUNNER_OS" not in launcher_env
+    assert "ACTIONS_ORCHESTRATION_ID" not in launcher_env
+    assert "CCACHE_TEMPDIR" not in launcher_env
+    assert "CI" not in launcher_env
+    assert "DEBIAN_FRONTEND" not in launcher_env
+    assert "HOSTNAME" not in launcher_env
     assert launcher_env["TTNN_CONFIG_OVERRIDES"] == '{"foo": "bar"}'
 
 

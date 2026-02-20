@@ -296,6 +296,26 @@ ENV_BLOCKLIST = frozenset(
     }
 )
 
+# Prefixes that should be stripped from inherited parent environment.
+# These are CI/runner metadata variables that are not required by rank processes.
+ENV_BLOCKLIST_PREFIXES = frozenset(
+    {
+        "GITHUB_",
+        "RUNNER_",
+    }
+)
+
+# Additional non-prefixed CI/container keys to exclude from inherited launcher env.
+ENV_LAUNCHER_ONLY_BLOCKLIST = frozenset(
+    {
+        "ACTIONS_ORCHESTRATION_ID",
+        "CCACHE_TEMPDIR",
+        "CI",
+        "DEBIAN_FRONTEND",
+        "HOSTNAME",
+    }
+)
+
 
 FORCE_NAME_ONLY_MPI_EXPORT_VARS = frozenset(
     {
@@ -313,20 +333,34 @@ def has_auto_passthrough_prefix(key: str) -> bool:
     return any(key.startswith(prefix) for prefix in ENV_PASSTHROUGH_PREFIXES)
 
 
+def has_blocked_prefix(key: str) -> bool:
+    """Return True when key starts with any configured blocklisted prefix."""
+    return any(key.startswith(prefix) for prefix in ENV_BLOCKLIST_PREFIXES)
+
+
+def is_blocklisted_env_var(key: str, include_launcher_only: bool = True) -> bool:
+    """Return True when key is blocked from parent-env inheritance.
+
+    include_launcher_only=False keeps launcher-only keys out of rank auto pass-through logic.
+    """
+    if key in ENV_BLOCKLIST:
+        return True
+    if has_blocked_prefix(key):
+        return True
+    return include_launcher_only and key in ENV_LAUNCHER_ONLY_BLOCKLIST
+
+
 def is_auto_passthrough_env_var(key: str) -> bool:
     """Return True when a key should be auto-passed to rank env via `-x KEY=value`.
 
     Rank auto-pass-through uses prefix allowlisting and excludes keys managed by ENV_BLOCKLIST.
     """
-    return has_auto_passthrough_prefix(key) and key not in ENV_BLOCKLIST
+    return has_auto_passthrough_prefix(key) and not is_blocklisted_env_var(key, include_launcher_only=False)
 
 
 def strip_blocklisted_env_vars(source_env: Dict[str, str]) -> Dict[str, str]:
-    """Return a copy of source_env with ENV_BLOCKLIST variables removed."""
-    sanitized_env = dict(source_env)
-    for key in ENV_BLOCKLIST:
-        sanitized_env.pop(key, None)
-    return sanitized_env
+    """Return a copy of source_env with exact-key and prefix blocklisted variables removed."""
+    return {key: value for key, value in source_env.items() if not is_blocklisted_env_var(key)}
 
 
 def get_auto_rank_passthrough_from_parent() -> tuple[Dict[str, str], List[str]]:
@@ -470,7 +504,7 @@ def get_launcher_environment() -> Dict[str, str]:
     so managed/rank-specific keys do not leak from the parent process.
     """
     launcher_env = strip_blocklisted_env_vars(os.environ)
-    stripped = sorted([key for key in ENV_BLOCKLIST if key in os.environ])
+    stripped = sorted([key for key in os.environ if is_blocklisted_env_var(key)])
 
     if stripped:
         logger.debug(f"{TT_RUN_PREFIX} Stripped {len(stripped)} blocklisted launcher variables: {', '.join(stripped)}")
@@ -761,6 +795,9 @@ def main(
           correct device visibility. Cluster descriptors and rank bindings configure this per-rank.
         - TT_MESH_ID, TT_MESH_HOST_RANK, TT_MESH_GRAPH_DESC_PATH: Derived from rank bindings/config
         - TT_RUN_ORIGINAL_CWD, TT_METAL_MOCK_CLUSTER_DESC_PATH: Set by tt-run internally
+        - CI/container metadata keys: ACTIONS_ORCHESTRATION_ID, CCACHE_TEMPDIR, CI,
+          DEBIAN_FRONTEND, HOSTNAME
+        - CI/container metadata prefixes: GITHUB_*, RUNNER_*
 
         This blocklist is applied to both:
         - Rank auto-pass-through (`-x KEY=value`)
@@ -892,7 +929,11 @@ def main(
 
         auto_rank_passthrough_vars = sorted([key for key in os.environ if is_auto_passthrough_env_var(key)])
         blocked_prefixed_vars = sorted(
-            [key for key in os.environ if has_auto_passthrough_prefix(key) and key in ENV_BLOCKLIST]
+            [
+                key
+                for key in os.environ
+                if has_auto_passthrough_prefix(key) and is_blocklisted_env_var(key, include_launcher_only=False)
+            ]
         )
         core_passthrough_vars = sorted(
             [key for key in ("HOME", "USER", "PATH", "VIRTUAL_ENV", "PYTHONHOME") if os.environ.get(key)]
