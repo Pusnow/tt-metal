@@ -88,14 +88,14 @@ class Generator(WarmupForwardMixin):
         ]
         self.tt_logits_accumulated_batched = []  # Temporary list for batched prefill
         self.prev_page_table = None
-        self.prefill_traces_warmup = False
+        self.prefill_warmup_completed = False
         self.trace_ids_decode = defaultdict(lambda: None)  # {return_logits: {device_id: trace_id}}
         self.trace_inputs_decode = defaultdict(lambda: None)
         self.trace_output_decode = defaultdict(lambda: None)
         self.enable_split_sampling = True
         self.model.enable_internal_trace = self.enable_split_sampling
 
-    def warmup_prefill_traces(
+    def prefill_warmup(
         self,
         tokens: torch.Tensor,
         page_table=None,
@@ -107,7 +107,7 @@ class Generator(WarmupForwardMixin):
         tt_out_logits_all_users=None,
     ):
         # Avoids an infinite loop
-        self.prefill_traces_warmup = True
+        self.prefill_warmup_completed = True
 
         # Llama70b always supports on-device sampling from metal
         sampling_on_device_enabled = True
@@ -116,7 +116,7 @@ class Generator(WarmupForwardMixin):
         sampling_parameters_sweeped = False
 
         self.model.switch_mode("prefill")
-        logger.info("Warming up prefill traces for all supported sequence lengths")
+        logger.info("Warming up prefill for all supported sequence lengths up to max sequence length")
         warmup_sequence_lengths = get_prefill_warmup_sequence_lengths(self.model.args.max_seq_len)
         # caching because running prefill can switch mode to decode
         for warmup_sequence_length in warmup_sequence_lengths:
@@ -170,7 +170,7 @@ class Generator(WarmupForwardMixin):
                 sampling_parameters_sweeped = True
 
         # trace_id_prefill dict check
-        logger.info("Prefill traces warmup completed")
+        logger.info("Prefill warmup completed")
 
     def prefill_forward_text(
         self,
@@ -190,8 +190,8 @@ class Generator(WarmupForwardMixin):
             x == 0 for x in start_pos
         ), f"Prefix caching is not supported for llama3_70b_galaxy, got start_pos: {start_pos}"
 
-        if self.prefill_traces_warmup is False:
-            self.warmup_prefill_traces(
+        if self.prefill_warmup_completed is False:
+            self.prefill_warmup(
                 tokens,
                 page_table,
                 kv_cache,
@@ -892,7 +892,7 @@ class Generator(WarmupForwardMixin):
         # page_table gets padded properly in prefill_forward_text
         # be sure to pad correctly for non traced sequences in future warmup calls
         page_table = torch.zeros(1, 1, dtype=torch.int32)
-        self.warmup_prefill_traces(
+        self.prefill_warmup(
             tokens=None,
             page_table=page_table,
             kv_cache=kv_cache,
