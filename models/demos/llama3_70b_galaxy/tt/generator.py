@@ -155,7 +155,7 @@ class Generator(WarmupForwardMixin):
 
                 for sampling_params in sampling_params_list:
                     logger.info(
-                        f"Warming up prefill sequence length: {warmup_sequence_length} with sampling params: {sampling_params}"
+                        f"Warming up prefill sequence length: {warmup_sequence_length} for batch size: {batch} with sampling params: {sampling_params}"
                     )
                     self.prefill_forward_text(
                         warmup_tokens,

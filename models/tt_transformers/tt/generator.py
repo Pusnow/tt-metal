@@ -146,6 +146,8 @@ class Generator(WarmupForwardMixin):
 
         skip_sequence_lengths = False
 
+        logger.warning("Batched prefill in TTT is not supported")
+
         # Sweep all sampling parameters for prefill warmup just once since it is sequence length agnostic
         sampling_parameters_sweeped = False
 
@@ -161,12 +163,8 @@ class Generator(WarmupForwardMixin):
 
                 for batch_size in [1, 32]:
                     if batch_size == 32:
-                        logger.warning("Batched prefill in TTT is not supported")
+                        # TODO: Remove continue when batched prefill is supported
                         continue
-
-                    logger.info(
-                        f"Warming up prefill for sequence length: {supported_length} for batch size: {batch_size}"
-                    )
 
                     warmup_tokens = torch.zeros(batch_size, supported_length, dtype=torch.long)
                     warmup_prompt_lens = torch.tensor([supported_length] * batch_size, dtype=torch.long)
@@ -200,7 +198,7 @@ class Generator(WarmupForwardMixin):
 
                     for param in sampling_params:
                         logger.info(
-                            f"Warming up prefill for sequence length: {supported_length} with sampling params: {param}"
+                            f"Warming up prefill for sequence length: {supported_length} for batch size: {batch_size} with sampling params: {param}"
                         )
                         self.prefill_forward_text(
                             warmup_tokens,
