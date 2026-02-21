@@ -226,8 +226,10 @@ struct FlashMLADecode {
                         args.full_grid_mcast_end_y,
                         q_input_mcast_semaphore_addr);
                     noc_semaphore_inc_multicast(q_input_mcast_sem_noc_addr, 1, args.full_grid_mcast_num_dests);
+                    // 7 is number of cores per block - 1, since multicast is only sent to other cores in the block
                     noc_semaphore_wait_min(q_input_mcast_semaphore_ptr, 7);
                 } else {
+                    // wait for 8 q heads
                     noc_semaphore_wait_min(q_input_mcast_semaphore_ptr, 8);
                 }
                 noc_semaphore_set(q_input_mcast_semaphore_ptr, 0);
