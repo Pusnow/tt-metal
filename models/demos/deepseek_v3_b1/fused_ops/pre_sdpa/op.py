@@ -482,8 +482,9 @@ class PreSDPA:
         mla_reducer_semaphore_id = 4
         mla_output_semaphore_id = 5
         mla_mcast_semaphore_id = 6
-        mla_q_input_mcast_semaphore_id = 7
-        mla_receiver_ready_semaphore_id = 8  # TODO: check if this is ok
+        mla_ncrisc_brisc_sync_semaphore_id = 7
+        mla_q_input_mcast_semaphore_id = 8
+        mla_receiver_ready_semaphore_id = 9  # TODO: check if this is ok
 
         # Calculate mcast data size in bytes (RMSNorm output = num_tiles * tile_size)
         mcast_data_size_bytes = num_tiles * tile_size
@@ -542,14 +543,16 @@ class PreSDPA:
         kv_cache_input_cb = 34  # Input CB for KV Cache Branch
 
         # MLA parameters
-        mla_q_in_cb = 35  # Input CB for MLA
-        mla_k_in_cb = 36  # Input CB for MLA
+        mla_q_in_cb = create_q_heads_out_cb  # In for MLA q heads
+        mla_compute_in_cb = 35  # Input CB for MLA all cores
+        mla_k_in_cb = 37  # Input CB for MLA
         mla_interm_out_cb = 37  # Intermediate output CB for MLA
         mla_interm_ms_cb = 38  # Intermediate MS CB for MLA
         mla_out_in_cb = 39  # Output input CB for MLA
-        mla_out_ms_cb = 40  # Output MS CB for MLA
+        mla_ms_in_cb = 40  # Output MS CB for MLA
         mla_out_o_cb = 41  # Output O CB for MLA
-        mla_out_final_cb = 42  # Output final CB for MLA
+        mla_out_ms_cb = 42  # Output MS CB for MLA
+        mla_out_final_cb = 43  # Output final CB for MLA
 
         # RMSNorm2 parameters (for 1536 element input using 16x32 tiles)
         rmsnorm2_numel = 1536
@@ -1102,7 +1105,7 @@ class PreSDPA:
         # Calculate parallelization parameters
         # Each batch (Q shard) gets 8 cores: 1 from each S block
         num_cores_per_batch = num_s_blocks  # 8 cores per Q shard (seq len parallelism)
-        num_active_cores = B * num_cores_per_batch  # Total active cores
+        num_active_mla_cores = B * num_cores_per_batch  # Total active cores
         num_cores_per_head = num_cores_per_batch // num_kv_heads  # Cores per KV head
         num_heads_per_core = max(1, math.ceil(num_kv_heads / num_cores_per_batch))
 
@@ -1155,7 +1158,7 @@ class PreSDPA:
         # Since all S blocks have 8 cores, num_mcast_dests is the same for all (7 = 8-1)
         num_mcast_dests = cores_per_s_block - 1  # 7 receivers per S block
 
-        flash_mla_brisc_named_compile_time_args = [
+        mla_brisc_named_compile_time_args = [
             ("vDHt", vDHt),
             ("Sk_chunk_t", Sk_chunk_t),
             ("num_cores_per_head", num_cores_per_head),
@@ -1172,11 +1175,11 @@ class PreSDPA:
             ("mla_receiver_ready_semaphore_id", mla_receiver_ready_semaphore_id),
             ("mla_k_in_cb", mla_k_in_cb),
             ("mla_out_in_cb", mla_out_in_cb),
-            ("mla_out_ms_cb", mla_out_ms_cb),
+            ("mla_ms_in_cb", mla_ms_in_cb),
             ("mla_out_o_cb", mla_out_o_cb),
             ("mla_out_ms_cb", mla_out_ms_cb),
         ]
-        flash_mla_ncrisc_named_compile_time_args = [
+        mla_ncrisc_named_compile_time_args = [
             ("St", St),
             ("DHt", DHt),
             ("Sk_chunk_t", Sk_chunk_t),
@@ -1193,7 +1196,7 @@ class PreSDPA:
             ("mla_compute_in_cb", mla_compute_in_cb),
             ("mla_k_in_cb", mla_k_in_cb),
         ]
-        flash_mla_trisc_named_compile_time_args = [
+        mla_trisc_named_compile_time_args = [
             ("St", St),
             ("DHt", DHt),
             ("vDHt", vDHt),
@@ -1211,7 +1214,7 @@ class PreSDPA:
             ("mla_interm_out_cb", mla_interm_out_cb),
             ("mla_interm_ms_cb", mla_interm_ms_cb),
             ("mla_out_in_cb", mla_out_in_cb),
-            ("mla_out_ms_cb", mla_out_ms_cb),
+            ("mla_ms_in_cb", mla_ms_in_cb),
             ("mla_out_o_cb", mla_out_o_cb),
             ("mla_out_ms_cb", mla_out_ms_cb),
             ("mla_out_final_cb", mla_out_final_cb),
@@ -1839,7 +1842,7 @@ class PreSDPA:
                 )
 
                 # Flash MLA cb descriptors
-                flash_mla_cb_descriptors = []
+                mla_cb_descriptors = []
 
                 q_df = data_format
                 k_df = kv_cache_tensor.dtype
@@ -1854,7 +1857,7 @@ class PreSDPA:
                 mla_intermed_ms_tiles = PNHt * optimized_mla_grid.NUM_TREE_REDUCTION_STEPS
 
                 # Use a separate cb for create q heads output for compute to wait on, same cb as create_q_heads_out_cb but on all the compute cores
-                flash_mla_q_in_cb_descriptor = ttnn.CBDescriptor(
+                mla_q_in_cb_descriptor = ttnn.CBDescriptor(
                     total_size=create_q_heads_out_total_size,
                     core_ranges=mla_core_grid,
                     format_descriptors=[
@@ -1864,7 +1867,7 @@ class PreSDPA:
                     ],
                 )
                 # cb_k_in: K input (full tile)
-                flash_mla_cb_descriptors.append(
+                mla_cb_descriptors.append(
                     ttnn.CBDescriptor(
                         total_size=k_tiles * k_tile_size,
                         core_ranges=mla_core_grid,
@@ -1875,7 +1878,7 @@ class PreSDPA:
 
                 if optimized_mla_grid.NUM_TREE_REDUCTION_STEPS > 0:
                     # cb_out_in: output input (tiny tile)
-                    flash_mla_cb_descriptors.append(
+                    mla_cb_descriptors.append(
                         ttnn.CBDescriptor(
                             total_size=mla_intermed_output_tiles * stats_tile_size,
                             core_ranges=mla_core_grid,
@@ -1886,7 +1889,7 @@ class PreSDPA:
                     )
 
                     # cb_ms_in: m/s stats input (m and s are packed into single tile)
-                    flash_mla_cb_descriptors.append(
+                    mla_cb_descriptors.append(
                         ttnn.CBDescriptor(
                             total_size=mla_intermed_ms_tiles * stats_tile_size,
                             core_ranges=mla_core_grid,
@@ -1899,7 +1902,7 @@ class PreSDPA:
                 # Position tensor is now height-sharded - no CB needed, read directly from L1
 
                 # mla_out_o_cb/mla_interm_out_cb: output O (tiny tile)
-                flash_mla_cb_descriptors.append(
+                mla_cb_descriptors.append(
                     ttnn.CBDescriptor(
                         total_size=out0_t * stats_tile_size,
                         core_ranges=mla_core_grid,
@@ -1913,7 +1916,7 @@ class PreSDPA:
                 )
 
                 # cb_out_ms/cb_interm_ms: output m/s stats (tiny tile, shared for both m and s)
-                flash_mla_cb_descriptors.append(
+                mla_cb_descriptors.append(
                     ttnn.CBDescriptor(
                         total_size=statistics_tiles * stats_tile_size,
                         core_ranges=mla_core_grid,
@@ -1925,7 +1928,7 @@ class PreSDPA:
                 )
 
                 # mla_out_final_cb: final sharded output
-                flash_mla_cb_descriptors.append(ttnn.cb_descriptor_from_sharded_tensor(mla_out_final_cb, output_tensor))
+                mla_cb_descriptors.append(ttnn.cb_descriptor_from_sharded_tensor(mla_out_final_cb, output_tensor))
 
                 kv_cache_tensor_accessor_args = ttnn.TensorAccessorArgs(kv_cache_tensor_device)
                 brisc_compile_time_args = kv_cache_tensor_accessor_args.get_compile_time_args()
@@ -1991,9 +1994,8 @@ class PreSDPA:
                     core_ranges=full_device_grid,
                     initial_value=0,
                 )
-                # Used for sdpa input cores to sync on q heads arrival
-                mla_q_input_mcast_semaphore_descriptor = ttnn.SemaphoreDescriptor(
-                    id=mla_q_input_mcast_semaphore_id,
+                mla_ncrisc_brisc_sync_semaphore_descriptor = ttnn.SemaphoreDescriptor(
+                    id=mla_ncrisc_brisc_sync_semaphore_id,
                     core_ranges=full_device_grid,
                     initial_value=0,
                 )
@@ -2002,9 +2004,118 @@ class PreSDPA:
                     core_ranges=full_device_grid,
                     initial_value=0,
                 )
+                # Used for sdpa input cores to sync on q heads arrival
+                mla_q_input_mcast_semaphore_descriptor = ttnn.SemaphoreDescriptor(
+                    id=mla_q_input_mcast_semaphore_id,
+                    core_ranges=full_device_grid,
+                    initial_value=0,
+                )
 
                 k_addr = kv_cache_tensor_device.buffer_address()
                 pos_addr = position_ids_replicated_device.buffer_address()
+
+                # Setup MLA per core runtime args
+                mla_ncrisc_per_core_args = []
+                mla_brisc_per_core_args = []
+                mla_trisc_per_core_args = []
+
+                output_core_physical_xs = []
+                output_core_physical_ys = []
+
+                for i in range(num_active_mla_cores):
+                    if i % num_cores_per_batch == 0:  # First core in batch group is output (S1)
+                        core_physical = device.worker_core_from_logical_core(mla_core_group[i])
+                        output_core_physical_xs.append(core_physical.x)
+                        output_core_physical_ys.append(core_physical.y)
+
+                s_block_mcast_coords = []
+                for s_idx in range(num_s_blocks):
+                    coords = optimized_mla_grid.physical_multicast_coords(device, s_idx)
+                    s_block_mcast_coords.append(coords)
+
+                for i in range(num_active_mla_cores):
+                    core = mla_core_group[i]
+
+                    s_block_idx = i % num_s_blocks
+                    cur_batch = i // num_cores_per_batch
+                    core_num_in_reduce = i % num_cores_per_head
+                    core_num_in_output = i % num_cores_per_batch
+
+                    do_reduce = 1 if optimized_mla_grid.is_tree_reduction_receiver(s_block_idx) else 0
+                    is_output_core = 1 if s_block_idx == 0 else 0
+                    is_mcast_sender = 1 if i < num_s_blocks else 0
+
+                    mcast_start_x, mcast_start_y, mcast_end_x, mcast_end_y, _ = s_block_mcast_coords[s_block_idx]
+
+                    if s_block_idx < 4:
+                        vc = s_block_idx & 0x1
+                    else:
+                        vc = 2 + ((s_block_idx - 4) & 0x1)
+
+                    output_core_noc_x = (
+                        output_core_physical_xs[cur_batch] if cur_batch < len(output_core_physical_xs) else 0
+                    )
+                    output_core_noc_y = (
+                        output_core_physical_ys[cur_batch] if cur_batch < len(output_core_physical_ys) else 0
+                    )
+
+                    # NCRISC per-core runtime args (common args: k_addr, pos_addr)
+                    mla_ncrisc_per_core_args.append(
+                        (
+                            core,
+                            [
+                                cur_batch,
+                                core_num_in_reduce,
+                                is_mcast_sender,
+                                mcast_start_x,
+                                mcast_start_y,
+                                mcast_end_x,
+                                mcast_end_y,
+                                vc,
+                            ],
+                        )
+                    )
+
+                    # Tree reduction partner coordinates
+                    tree_reduction_info = optimized_mla_grid.get_tree_reduction_partner_coords(
+                        device, s_block_idx, cur_batch
+                    )
+
+                    # BRISC per-core runtime args (common args: pos_addr)
+                    mla_brisc_args = [
+                        cur_batch,
+                        core_num_in_reduce,
+                        is_mcast_sender,
+                        is_output_core,
+                        mcast_start_x,
+                        mcast_start_y,
+                        mcast_end_x,
+                        mcast_end_y,
+                        output_core_noc_x,
+                        output_core_noc_y,
+                    ]
+                    for role_code, partner_s_block_idx, partner_x, partner_y in tree_reduction_info:
+                        mla_brisc_args.extend([role_code, partner_s_block_idx, partner_x, partner_y])
+                    mla_brisc_per_core_args.append((core, mla_brisc_args))
+
+                    is_sender_after_reduce = (
+                        1 if (do_reduce and optimized_mla_grid.is_tree_reduction_sender(s_block_idx)) else 0
+                    )
+
+                    # TRISC per-core runtime args (common args: pos_addr)
+                    mla_trisc_args = [
+                        do_reduce,
+                        is_output_core,
+                        0,  # cur_head (always 0, num_heads_per_core=1)
+                        cur_batch,
+                        core_num_in_reduce,
+                        core_num_in_output,
+                        is_sender_after_reduce,
+                    ]
+                    for role_code, partner_s_block_idx, partner_x, partner_y in tree_reduction_info:
+                        mla_trisc_args.extend([role_code, partner_s_block_idx])
+                    mla_trisc_per_core_args.append((core, mla_trisc_args))
+
                 # ================================================================
                 # CCL Broadcast common runtime args (computed before UnifiedKernelDescriptor)
                 # These are common to all cores since only one core participates in CCL
@@ -2045,6 +2156,8 @@ class PreSDPA:
                         int(input_tensor_device.buffer_address()),  # tensor_address0
                         tile_id_start,  # tile_id_start
                         bcast_num_pages,  # tile_id_end
+                        kv_cache_tensor_device.buffer_address(),
+                        position_ids_replicated_device.buffer_address(),
                     ]
 
                     brisc_bcast_common_args = [
@@ -2063,6 +2176,7 @@ class PreSDPA:
                         ring_index,
                         int(secondary_sync_sem_addr),
                         num_connections,
+                        len(mla_brisc_per_core_args),
                     ]
 
                 # TRISC common runtime args (shared scalar values)
@@ -2074,6 +2188,7 @@ class PreSDPA:
                     kv_cache_input_cb,
                     kv_cache_output_cb,
                     kv_cache_intermed_cb,
+                    position_ids_replicated_device.buffer_address(),
                 ]
 
                 unified_kernel = UnifiedKernelDescriptor(
@@ -2097,7 +2212,7 @@ class PreSDPA:
                     + kv_rmsnorm_ncrisc_named_compile_time_args
                     + dkv_gather_sender_named_compile_time_args
                     + krope_ncrisc_named_compile_time_args
-                    + flash_mla_ncrisc_named_compile_time_args,
+                    + mla_ncrisc_named_compile_time_args,
                     # NCRISC common runtime args:
                     ncrisc_common_runtime_args=ncrisc_bcast_common_args,
                     # BRISC named compile-time args: bcast + rmsnorm reader (for gamma setup) + mcast sender + matmul + gather_reduce receiver + matmul2 + mcast2 + matmul3 + qrope + create_q_heads + dkv_matmul + dkv_gather_receiver + kv_rmsnorm
@@ -2114,10 +2229,14 @@ class PreSDPA:
                     + dkv_gather_receiver_named_compile_time_args
                     + kv_rmsnorm_brisc_named_compile_time_args
                     + kv_cache_brisc_named_compile_time_args
-                    + flash_mla_brisc_named_compile_time_args,
+                    + mla_brisc_named_compile_time_args,
                     # BRISC common runtime args: bcast args
                     brisc_common_runtime_args=brisc_bcast_common_args
-                    + [int(kv_cache_tensor_device.buffer_address()), position_id],
+                    + [
+                        int(kv_cache_tensor_device.buffer_address()),
+                        position_id,
+                        int(position_ids_replicated_device.buffer_address()),
+                    ],
                     # TRISC named compile-time args: rmsnorm compute + matmul + gather-reduce + rmsnorm2 + matmul2 + matmul3 + qrope + create_q_heads + dkv_matmul + kv_rmsnorm + krope
                     trisc_named_compile_time_args=bcast_trisc_named_compile_time_args
                     + rmsnorm_compute_named_compile_time_args
@@ -2132,7 +2251,7 @@ class PreSDPA:
                     + kv_rmsnorm_trisc_named_compile_time_args
                     + krope_trisc_named_compile_time_args
                     + kv_cache_trisc_named_compile_time_args
-                    + flash_mla_trisc_named_compile_time_args,
+                    + mla_trisc_named_compile_time_args,
                     # TRISC common runtime args (shared by all cores)
                     trisc_common_runtime_args=trisc_common_runtime_args,
                     trisc_compute_config=ttnn.ComputeConfigDescriptor(
@@ -2218,7 +2337,9 @@ class PreSDPA:
                     # Per-core runtime args for fabric (BRISC only, on worker_core)
                     # Initialize empty args that will be populated by setup_routing_plane_connection
                     per_core_runtime_args_descriptor=PerCoreRuntimeArgsDescriptor(
-                        brisc_args=[(worker_core, [])],  # Fabric args appended after program creation
+                        ncrisc_args=mla_ncrisc_per_core_args,
+                        brisc_args=mla_brisc_per_core_args,  # Fabric args appended after program creation
+                        trisc_args=mla_trisc_per_core_args,
                     ),
                     noc_mode=noc_mode,
                 )
@@ -2274,10 +2395,11 @@ class PreSDPA:
                         mcast_receiver_semaphore_descriptor,  # ID 1
                         gather_noc0_receiver_semaphore_descriptor,  # ID 2 (reused by create_q_heads)
                         gather_noc1_receiver_semaphore_descriptor,  # ID 3
-                        flash_mla_reducer_semaphore_de,  # ID 4
-                        flash_mla_output_semaphore_descriptor,  # ID 5
-                        flash_mla_mcast_semaphore_descriptor,  # ID 6
-                        flash_mla_ncrisc_brisc_sync_semaphore_descriptor,  # ID 7
+                        mla_reducer_semaphore_descriptor,  # ID 4
+                        mla_output_semaphore_descriptor,  # ID 5
+                        mla_mcast_semaphore_descriptor,  # ID 6
+                        mla_ncrisc_brisc_sync_semaphore_descriptor,  # ID 7
+                        mla_q_input_mcast_semaphore_descriptor,  # ID 8
                     ],
                 )
 

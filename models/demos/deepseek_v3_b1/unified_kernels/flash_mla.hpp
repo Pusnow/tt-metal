@@ -3,19 +3,21 @@
 
 #pragma once
 
-#include "../../../unified_kernels/kernel_op_api.hpp"
-#include "rt_args_common.hpp"
+#include "kernel_op_api.hpp"
+#include "../micro_ops/flash_mla/kernels/rt_args_common.hpp"
 
 #if defined(COMPILE_FOR_NCRISC)
-#include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
+#include <stdint.h>
+#include "mcast.hpp"
 #elif defined(COMPILE_FOR_BRISC)
 #include "api/dataflow/dataflow_api.h"
+#include "mcast.hpp"
 #include "api/debug/assert.h"
 #elif defined(COMPILE_FOR_TRISC)
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
-#include "../../../kernel_includes/tt_metal/include/compute_kernel_api/sdpa.h"
+#include "../kernel_includes/tt_metal/include/compute_kernel_api/sdpa.h"
 #include "api/compute/eltwise_unary/exp.h"
 #endif
 
@@ -61,6 +63,39 @@ struct FlashMLADecode {
     // Args structs - different layout per RISC.
     // Includes both per-core runtime values and compile-time constants.
     // ========================================================================
+
+    template <uint32_t k_page_size_, uint32_t vDHt_, uint32_t cb_out_o_>
+    struct WriterCTArgs {
+        static constexpr uint32_t k_page_size = k_page_size_;
+        static constexpr uint32_t vDHt = vDHt_;
+        static constexpr uint32_t cb_out_o = cb_out_o_;
+    };
+
+    struct ReaderCTArgs {};
+
+    template <
+        uint32_t cb_q_in_,
+        uint32_t cb_compute_in_,
+        uint32_t cb_k_in_,
+        uint32_t cb_interm_out_,
+        uint32_t cb_interm_ms_,
+        uint32_t cb_out_in_,
+        uint32_t cb_ms_in_,
+        uint32_t cb_out_o_,
+        uint32_t cb_out_ms_,
+        uint32_t cb_out_final_>
+    struct ComputeCTArgs {
+        static constexpr uint32_t cb_q_in = cb_q_in_;
+        static constexpr uint32_t cb_compute_in = cb_compute_in_;
+        static constexpr uint32_t cb_k_in = cb_k_in_;
+        static constexpr uint32_t cb_interm_out = cb_interm_out_;
+        static constexpr uint32_t cb_interm_ms = cb_interm_ms_;
+        static constexpr uint32_t cb_out_in = cb_out_in_;
+        static constexpr uint32_t cb_ms_in = cb_ms_in_;
+        static constexpr uint32_t cb_out_o = cb_out_o_;
+        static constexpr uint32_t cb_out_ms = cb_out_ms_;
+        static constexpr uint32_t cb_out_final = cb_out_final_;
+    };
 
     struct ReaderArgs {
         uint32_t q_addr;
@@ -141,26 +176,21 @@ struct FlashMLADecode {
         uint32_t k_chunk_size;
         uint32_t num_cores_per_head;
         uint32_t num_tree_reduction_steps;
-        uint32_t cb_q_in;
-        uint32_t cb_compute_in;
-        uint32_t cb_k_in;
-        uint32_t cb_interm_out;
-        uint32_t cb_interm_ms;
-        uint32_t cb_out_in;
-        uint32_t cb_ms_in;
-        uint32_t cb_out_o;
-        uint32_t cb_out_ms;
-        uint32_t cb_out_final;
     };
 
     using RTArgs = unified_kernels::SelectByRISCV<ReaderArgs, WriterArgs, ComputeArgs>;
 
     // ========================================================================
-    // Op
+    // Op - templated on CTArgs (compile-time args) and IsActiveCore
     // ========================================================================
+    template <typename CTArgs, bool IsActiveCore>
     class Op {
     public:
-        void operator()(const RTArgs& args) { impl(args); }
+        void operator()(const RTArgs& args) {
+            if constexpr (IsActiveCore) {
+                impl(args);
+            }
+        }
 
     private:
         void impl([[maybe_unused]] const RTArgs& args) {
@@ -289,10 +319,9 @@ struct FlashMLADecode {
 // ====================================================================
 #elif defined(COMPILE_FOR_BRISC)
             constexpr uint8_t MCAST_NOC = 0;
-            // Values that must remain constexpr (used as template params / static_assert)
-            constexpr uint32_t k_page_size = get_named_compile_time_arg_val("k_page_size");
-            constexpr uint32_t vDHt = get_named_compile_time_arg_val("vDHt");
-            constexpr uint32_t cb_out_o = get_named_compile_time_arg_val("cb_out_o");
+            constexpr uint32_t k_page_size = CTArgs::k_page_size;
+            constexpr uint32_t vDHt = CTArgs::vDHt;
+            constexpr uint32_t cb_out_o = CTArgs::cb_out_o;
 
             constexpr uint32_t out_chunk_tiles = vDHt;
             constexpr uint32_t tile_bytes_intermed = get_tile_size(cb_out_o);
@@ -319,21 +348,20 @@ struct FlashMLADecode {
                 uint32_t q_write_ptr = get_write_ptr(args.cb_compute_in);
                 if (is_output_core) {
                     cb_wait_front(args.cb_q_in, q_chunk_tiles);
-                    uint64_t q_input_mcast_sem_noc_addr = get_noc_multicast_addr(
+                    uint64_t q_input_mcast_sem_noc_addr = get_noc_multicast_addr<MCAST_NOC>(
                         args.full_grid_mcast_start_x,
                         args.full_grid_mcast_start_y,
                         args.full_grid_mcast_end_x,
                         args.full_grid_mcast_end_y,
-                        q_input_mcast_semaphore_addr,
-                        MCAST_NOC);
-                    noc_semaphore_inc_multicast</*posted=*/true>(
-                        q_input_mcast_sem_noc_addr, 1, args.full_grid_mcast_num_dests, MCAST_NOC);
-                    noc_semaphore_wait_min(q_input_mcast_semaphore_ptr, 7);
+                        q_input_mcast_semaphore_addr);
+                    //       noc_semaphore_inc_multicast</*posted=*/true>(
+                    //          q_input_mcast_sem_noc_addr, 1, args.full_grid_mcast_num_dests, MCAST_NOC);
+                    //    noc_semaphore_wait_min(q_input_mcast_semaphore_ptr, 7);
                 } else {
-                    noc_semaphore_wait_min(q_input_mcast_semaphore_ptr, 8);
+                    //  noc_semaphore_wait_min(q_input_mcast_semaphore_ptr, 8);
                 }
                 //                DPRINT << "setting semaphore to 0" << ENDL();
-                noc_semaphore_set(q_input_mcast_semaphore_ptr, 0);
+                // noc_semaphore_set(q_input_mcast_semaphore_ptr, 0);
 
                 cb_reserve_back(args.cb_compute_in, q_chunk_tiles);
                 noc_async_read(q_read_addr, q_write_ptr, args.q_chunk_size_bytes);
@@ -376,8 +404,8 @@ struct FlashMLADecode {
                 volatile tt_l1_ptr uint32_t* receiver_ready_semaphore_ptr =
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(receiver_ready_semaphore_addr);
 
-                const uint64_t mcast_noc_addr = get_noc_multicast_addr(
-                    args.mcast_start_x, args.mcast_start_y, args.mcast_end_x, args.mcast_end_y, 0, MCAST_NOC);
+                const uint64_t mcast_noc_addr = get_noc_multicast_addr<MCAST_NOC>(
+                    args.mcast_start_x, args.mcast_start_y, args.mcast_end_x, args.mcast_end_y, 0);
                 const uint64_t mcast_sem_addr = mcast_noc_addr | mcast_semaphore_addr;
 
                 noc_semaphore_set(mcast_semaphore_ptr, 1);
@@ -489,13 +517,22 @@ struct FlashMLADecode {
 // TRISC (Compute)
 // ====================================================================
 #elif defined(COMPILE_FOR_TRISC)
-            // Values that must remain constexpr (used as template params / static_assert)
             constexpr uint32_t DHt = get_named_compile_time_arg_val("DHt");
             constexpr uint32_t vDHt = get_named_compile_time_arg_val("vDHt");
             constexpr uint32_t Sq_chunk_t = get_named_compile_time_arg_val("PNHt");
             constexpr uint32_t Sk_chunk_t = get_named_compile_time_arg_val("Sk_chunk_t");
             constexpr uint32_t scale_fp32 = get_named_compile_time_arg_val("scale_fp32");
             constexpr uint32_t dst_size = get_named_compile_time_arg_val("dst_size");
+            constexpr uint32_t cb_q_in = CTArgs::cb_q_in;
+            constexpr uint32_t cb_compute_in = CTArgs::cb_compute_in;
+            constexpr uint32_t cb_k_in = CTArgs::cb_k_in;
+            constexpr uint32_t cb_interm_out = CTArgs::cb_interm_out;
+            constexpr uint32_t cb_interm_ms = CTArgs::cb_interm_ms;
+            constexpr uint32_t cb_out_in = CTArgs::cb_out_in;
+            constexpr uint32_t cb_ms_in = CTArgs::cb_ms_in;
+            constexpr uint32_t cb_out_o = CTArgs::cb_out_o;
+            constexpr uint32_t cb_out_ms = CTArgs::cb_out_ms;
+            constexpr uint32_t cb_out_final = CTArgs::cb_out_final;
 
             constexpr uint32_t q_chunk_tiles = Sq_chunk_t * DHt;
             constexpr uint32_t out_chunk_tiles = Sq_chunk_t * vDHt;
@@ -515,7 +552,7 @@ struct FlashMLADecode {
             PACK(ckernel::t6_semaphore_init(SFPU_FPU, 0, 1));
             PACK((llk_math_sfpu_sdpa_reduce_row_init<false, DST_ACCUM_MODE, DataFormat::Float16_b>()));
             PACK(SFPU_TEMPLATE_INIT_KERNEL(exponential, sfpu::exp_init, true, true, scale_fp32, true));
-            sdpa_custom_mm_block_init<transpose_k>(args.cb_compute_in, args.cb_k_in, args.cb_out_o, Sk_chunk_t);
+            sdpa_custom_mm_block_init<transpose_k>(cb_compute_in, cb_k_in, cb_out_o, Sk_chunk_t);
 
             volatile tt_l1_ptr uint32_t* pos_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.pos_addr);
             uint32_t cur_pos = pos_ptr[0];
@@ -554,17 +591,17 @@ struct FlashMLADecode {
             uint32_t sdpa_output_cb = 0;
             uint32_t sdpa_ms_cb = 0;
             if (sdpa_output_is_final) {
-                sdpa_output_cb = args.cb_out_final;
-                sdpa_ms_cb = args.cb_out_ms;
+                sdpa_output_cb = cb_out_final;
+                sdpa_ms_cb = cb_out_ms;
             } else if (num_cores_to_wait > 0) {
-                sdpa_output_cb = args.cb_interm_out;
-                sdpa_ms_cb = args.cb_interm_ms;
+                sdpa_output_cb = cb_interm_out;
+                sdpa_ms_cb = cb_interm_ms;
             } else {
-                sdpa_output_cb = args.cb_out_o;
-                sdpa_ms_cb = args.cb_out_ms;
+                sdpa_output_cb = cb_out_o;
+                sdpa_ms_cb = cb_out_ms;
             }
             uint32_t num_chunks = (k_chunk_end - k_chunk_start + args.num_cores_per_head - 1) / args.num_cores_per_head;
-            cb_wait_front(args.cb_compute_in, q_chunk_tiles);
+            cb_wait_front(cb_compute_in, q_chunk_tiles);
             cb_reserve_back(sdpa_output_cb, vDHt);
             cb_reserve_back(sdpa_ms_cb, Sq_chunk_t);
             tile_regs_acquire();
@@ -579,8 +616,8 @@ struct FlashMLADecode {
                     transpose_v,
                     packed_tile_size,
                     exp_approx_mode>(
-                    args.cb_compute_in,
-                    args.cb_k_in,
+                    cb_compute_in,
+                    cb_k_in,
                     sdpa_output_cb,
                     mm1_dst_offset,
                     mm2_dst_offset,
@@ -596,7 +633,7 @@ struct FlashMLADecode {
                 cb_push_back(sdpa_ms_cb, Sq_chunk_t);
             } else {
                 compute_sdpa_recip<out_chunk_tiles, exp_approx_mode, scale_bf16>(
-                    args.cb_compute_in, sum_dst_offset, corr_exp_dst_offset, mm2_dst_offset);
+                    cb_compute_in, sum_dst_offset, corr_exp_dst_offset, mm2_dst_offset);
             }
             for (uint32_t i = 0; i < out_chunk_tiles; i += 2) {
                 PACK(t6_semaphore_wait_on_zero<p_stall::STALL_PACK>(semaphore::FPU_SFPU));
@@ -617,40 +654,24 @@ struct FlashMLADecode {
             if (do_reduce) {
                 exp_tile_init<exp_approx_mode, false, scale_fp32>();
                 if (num_cores_to_wait > 0) {
-                    reconfig_data_format_srca<false, true>(args.cb_ms_in);
+                    reconfig_data_format_srca<false, true>(cb_ms_in);
                     for (uint32_t i = 0; i < num_cores_to_wait - 1; i++) {
                         sdpa_tail<exp_approx_mode, false, block_size, num_blocks, scale_fp32, VectorMode::C>(
-                            args.cb_ms_in,
-                            args.cb_interm_ms,
-                            args.cb_interm_ms,
-                            args.cb_out_in,
-                            args.cb_interm_out,
-                            args.cb_interm_out);
+                            cb_ms_in, cb_interm_ms, cb_interm_ms, cb_out_in, cb_interm_out, cb_interm_out);
                     }
                     if (is_sender_after_reduce) {
                         sdpa_tail<exp_approx_mode, false, block_size, num_blocks, scale_fp32, VectorMode::C>(
-                            args.cb_ms_in,
-                            args.cb_interm_ms,
-                            args.cb_out_ms,
-                            args.cb_out_in,
-                            args.cb_interm_out,
-                            args.cb_out_o);
+                            cb_ms_in, cb_interm_ms, cb_out_ms, cb_out_in, cb_interm_out, cb_out_o);
                     } else {
                         sdpa_tail<exp_approx_mode, true, block_size, num_blocks, scale_fp32, VectorMode::C>(
-                            args.cb_ms_in,
-                            args.cb_interm_ms,
-                            args.cb_out_ms,
-                            args.cb_out_in,
-                            args.cb_interm_out,
-                            args.cb_out_final);
+                            cb_ms_in, cb_interm_ms, cb_out_ms, cb_out_in, cb_interm_out, cb_out_final);
                     }
                 }
             }
 
-            cb_pop_front(args.cb_compute_in, q_chunk_tiles);
+            cb_pop_front(cb_compute_in, q_chunk_tiles);
             if (do_output) {
-                // Compute pops q heads, assuming all other cores have read in q heads
-                cb_pop_front(args.cb_q_in, q_chunk_tiles);
+                cb_pop_front(cb_q_in, q_chunk_tiles);
             }
 #endif
         }

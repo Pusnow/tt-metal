@@ -469,10 +469,10 @@ def test_pre_sdpa(
     #    ttnn.CoreCoord(0, 1), ttnn.CoreCoord(SDPA_INPUT_GRID_COLS - 1, 1 + SDPA_INPUT_GRID_ROWS - 1)
     # )
     sdpa_tile = ttnn.Tile([8, 32])  # Tilize tile shape for CreateQHeads output
-    sdpa_input_output_shape = (SDPA_INPUT_NUM_CORES * HEADS_PER_ROW, QNOPE_OUT_DIM)  # [64, 576] total
-    sdpa_input_output_shard_shape = (HEADS_PER_ROW, QNOPE_OUT_DIM)  # [8, 576] per core
+    sdpa_input_output_shape = (SDPA_INPUT_NUM_CORES * HEADS_PER_ROW, QNOPE_OUT_DIM)  # [64, 512] total
+    sdpa_input_output_shard_shape = (HEADS_PER_ROW, QNOPE_OUT_DIM)  # [8, 512] per core
     sdpa_input_output_shard_spec = ttnn.ShardSpec(
-        sdpa_grid_crs,
+        sdpa_input_output_grid_crs,
         sdpa_input_output_shard_shape,
         ttnn.ShardOrientation.ROW_MAJOR,
     )
@@ -682,8 +682,6 @@ def test_pre_sdpa(
         f"KV cache: ND sharded, DRAM banks: {num_banks} (optimal order: {grid.OPTIMAL_DRAM_BANK_ORDER}), chunks: {num_chunks}, shard_shape: [1, 1, {program_config.k_chunk_size}, {kvpe_dim}]"
     )
 
-    print("q_core_grid", q_core_grid)
-
     ttnn_kv_cache = ttnn.from_torch(
         torch_kv_cache,
         dtype=ttnn.bfloat8_b,
@@ -736,7 +734,7 @@ def test_pre_sdpa(
             position_id,
             tt_position_ids_replicated,
             scale,
-            ttnn_sdpa_input_output,
+            ttnn_sdpa_output,
             sdpa_kv_cache_buffer,
             sdpa_out_interm_buffer,
             sender_coord,

@@ -7,7 +7,7 @@
 // BRISC (Writer):  Multicast K to S block receivers, tree reduction send/receive
 // TRISC (Compute): SDPA flash attention chunking, tree reduction tail
 
-#include "flash_mla_kernel.hpp"
+#include "../../../unified_kernels/flash_mla.hpp"
 #include "../../../unified_kernels/kernel_utils.hpp"
 
 void kernel_main() {
@@ -37,6 +37,8 @@ void kernel_main() {
         .receiver_ready_semaphore_id = get_named_compile_time_arg_val("receiver_ready_semaphore_id"),
         .cb_k_in = get_named_compile_time_arg_val("cb_k_in"),
     };
+
+    using FlashMLACTArgs = deepseek_b1_ops::FlashMLADecode::ReaderCTArgs;
 
 #elif defined(COMPILE_FOR_BRISC)
     constexpr uint32_t num_tree_reduction_steps = get_named_compile_time_arg_val("num_tree_reduction_steps");
@@ -94,6 +96,11 @@ void kernel_main() {
         .full_grid_mcast_num_dests = get_named_compile_time_arg_val("full_grid_mcast_num_dests"),
     };
 
+    using FlashMLACTArgs = deepseek_b1_ops::FlashMLADecode::WriterCTArgs<
+        get_named_compile_time_arg_val("k_page_size"),
+        get_named_compile_time_arg_val("vDHt"),
+        get_named_compile_time_arg_val("cb_out_o")>;
+
 #elif defined(COMPILE_FOR_TRISC)
     constexpr uint32_t num_tree_reduction_steps = get_named_compile_time_arg_val("num_tree_reduction_steps");
     uint32_t arg_idx = 0;
@@ -120,17 +127,19 @@ void kernel_main() {
         .k_chunk_size = get_named_compile_time_arg_val("k_chunk_size"),
         .num_cores_per_head = get_named_compile_time_arg_val("num_cores_per_head"),
         .num_tree_reduction_steps = num_tree_reduction_steps,
-        .cb_q_in = get_named_compile_time_arg_val("cb_q_in"),
-        .cb_compute_in = get_named_compile_time_arg_val("cb_compute_in"),
-        .cb_k_in = get_named_compile_time_arg_val("cb_k_in"),
-        .cb_interm_out = get_named_compile_time_arg_val("cb_interm_out"),
-        .cb_interm_ms = get_named_compile_time_arg_val("cb_interm_ms"),
-        .cb_out_in = get_named_compile_time_arg_val("cb_out_in"),
-        .cb_ms_in = get_named_compile_time_arg_val("cb_ms_in"),
-        .cb_out_o = get_named_compile_time_arg_val("cb_out_o"),
-        .cb_out_ms = get_named_compile_time_arg_val("cb_out_ms"),
-        .cb_out_final = get_named_compile_time_arg_val("cb_out_final"),
     };
+
+    using FlashMLACTArgs = deepseek_b1_ops::FlashMLADecode::ComputeCTArgs<
+        get_named_compile_time_arg_val("cb_q_in"),
+        get_named_compile_time_arg_val("cb_compute_in"),
+        get_named_compile_time_arg_val("cb_k_in"),
+        get_named_compile_time_arg_val("cb_interm_out"),
+        get_named_compile_time_arg_val("cb_interm_ms"),
+        get_named_compile_time_arg_val("cb_out_in"),
+        get_named_compile_time_arg_val("cb_ms_in"),
+        get_named_compile_time_arg_val("cb_out_o"),
+        get_named_compile_time_arg_val("cb_out_ms"),
+        get_named_compile_time_arg_val("cb_out_final")>;
 #endif
 
 #if defined(COMPILE_FOR_BRISC)
@@ -138,6 +147,7 @@ void kernel_main() {
         unified_kernels::setup_sharded_buffer(args.cb_q_in, args.DHt);
     }
 #endif
-    deepseek_b1_ops::FlashMLADecode::Op op;
+
+    deepseek_b1_ops::FlashMLADecode::Op<FlashMLACTArgs, true> op;
     op(args);
 }
