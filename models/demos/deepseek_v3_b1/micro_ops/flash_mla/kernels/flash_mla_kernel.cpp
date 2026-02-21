@@ -19,6 +19,9 @@ void kernel_main() {
         .cur_batch = get_arg_val<uint32_t>(arg_idx++),
         .core_num_in_reduce = get_arg_val<uint32_t>(arg_idx++),
         .is_mcast_sender = get_arg_val<uint32_t>(arg_idx++),
+        .is_output_core = get_arg_val<uint32_t>(arg_idx++),
+        .output_core_noc_x = get_arg_val<uint32_t>(arg_idx++),
+        .output_core_noc_y = get_arg_val<uint32_t>(arg_idx++),
         .mcast_start_x = get_arg_val<uint32_t>(arg_idx++),
         .mcast_start_y = get_arg_val<uint32_t>(arg_idx++),
         .mcast_end_x = get_arg_val<uint32_t>(arg_idx++),
@@ -33,9 +36,18 @@ void kernel_main() {
         .mcast_semaphore_id = get_named_compile_time_arg_val("mcast_semaphore_id"),
         .k_page_size = get_named_compile_time_arg_val("k_page_size"),
         .k_num_pages = get_named_compile_time_arg_val("k_num_pages"),
+        .q_chunk_size_bytes = get_named_compile_time_arg_val("q_chunk_size_bytes"),
+        .full_grid_mcast_start_x = get_named_compile_time_arg_val("full_grid_mcast_start_x"),
+        .full_grid_mcast_start_y = get_named_compile_time_arg_val("full_grid_mcast_start_y"),
+        .full_grid_mcast_end_x = get_named_compile_time_arg_val("full_grid_mcast_end_x"),
+        .full_grid_mcast_end_y = get_named_compile_time_arg_val("full_grid_mcast_end_y"),
+        .full_grid_mcast_num_dests = get_named_compile_time_arg_val("full_grid_mcast_num_dests"),
+        .q_input_mcast_semaphore_id = get_named_compile_time_arg_val("q_input_mcast_semaphore_id"),
         .ncrisc_brisc_sync_semaphore_id = get_named_compile_time_arg_val("ncrisc_brisc_sync_semaphore_id"),
         .receiver_ready_semaphore_id = get_named_compile_time_arg_val("receiver_ready_semaphore_id"),
         .cb_k_in = get_named_compile_time_arg_val("cb_k_in"),
+        .cb_q_in = get_named_compile_time_arg_val("cb_q_in"),
+        .cb_compute_in = get_named_compile_time_arg_val("cb_compute_in"),
     };
 
     using FlashMLACTArgs = deepseek_b1_ops::FlashMLADecode::ReaderCTArgs;
@@ -46,13 +58,10 @@ void kernel_main() {
     uint32_t cur_batch = get_arg_val<uint32_t>(arg_idx++);
     uint32_t core_num_in_reduce = get_arg_val<uint32_t>(arg_idx++);
     uint32_t is_mcast_sender = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t is_output_core = get_arg_val<uint32_t>(arg_idx++);
     uint32_t mcast_start_x = get_arg_val<uint32_t>(arg_idx++);
     uint32_t mcast_start_y = get_arg_val<uint32_t>(arg_idx++);
     uint32_t mcast_end_x = get_arg_val<uint32_t>(arg_idx++);
     uint32_t mcast_end_y = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t output_core_noc_x = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t output_core_noc_y = get_arg_val<uint32_t>(arg_idx++);
     tt_l1_ptr uint32_t* tree_reduction_info = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
     arg_idx += num_tree_reduction_steps * 4;
 
@@ -61,7 +70,6 @@ void kernel_main() {
         .cur_batch = cur_batch,
         .core_num_in_reduce = core_num_in_reduce,
         .is_mcast_sender = is_mcast_sender,
-        .is_output_core = is_output_core,
         .mcast_start_x = mcast_start_x,
         .mcast_start_y = mcast_start_y,
         .mcast_end_x = mcast_end_x,
@@ -70,7 +78,6 @@ void kernel_main() {
         .Sk_chunk_t = get_named_compile_time_arg_val("Sk_chunk_t"),
         .num_cores_per_head = get_named_compile_time_arg_val("num_cores_per_head"),
         .reducer_semaphore_id = get_named_compile_time_arg_val("reducer_semaphore_id"),
-        .q_chunk_size_bytes = get_named_compile_time_arg_val("q_chunk_size_bytes"),
         .k_chunk_size = get_named_compile_time_arg_val("k_chunk_size"),
         .q_tile_height = get_named_compile_time_arg_val("q_tile_height"),
         .DHt = get_named_compile_time_arg_val("DHt"),
@@ -80,20 +87,10 @@ void kernel_main() {
         .k_num_pages = get_named_compile_time_arg_val("k_num_pages"),
         .num_tree_reduction_steps = num_tree_reduction_steps,
         .receiver_ready_semaphore_id = get_named_compile_time_arg_val("receiver_ready_semaphore_id"),
-        .q_input_mcast_semaphore_id = get_named_compile_time_arg_val("q_input_mcast_semaphore_id"),
-        .output_core_noc_x = output_core_noc_x,
-        .output_core_noc_y = output_core_noc_y,
-        .cb_q_in = get_named_compile_time_arg_val("cb_q_in"),
-        .cb_compute_in = get_named_compile_time_arg_val("cb_compute_in"),
         .cb_k_in = get_named_compile_time_arg_val("cb_k_in"),
         .cb_out_in = get_named_compile_time_arg_val("cb_out_in"),
         .cb_ms_in = get_named_compile_time_arg_val("cb_ms_in"),
         .cb_out_ms = get_named_compile_time_arg_val("cb_out_ms"),
-        .full_grid_mcast_start_x = get_named_compile_time_arg_val("full_grid_mcast_start_x"),
-        .full_grid_mcast_start_y = get_named_compile_time_arg_val("full_grid_mcast_start_y"),
-        .full_grid_mcast_end_x = get_named_compile_time_arg_val("full_grid_mcast_end_x"),
-        .full_grid_mcast_end_y = get_named_compile_time_arg_val("full_grid_mcast_end_y"),
-        .full_grid_mcast_num_dests = get_named_compile_time_arg_val("full_grid_mcast_num_dests"),
     };
 
     using FlashMLACTArgs = deepseek_b1_ops::FlashMLADecode::WriterCTArgs<
@@ -142,7 +139,7 @@ void kernel_main() {
         get_named_compile_time_arg_val("cb_out_final")>;
 #endif
 
-#if defined(COMPILE_FOR_BRISC)
+#if defined(COMPILE_FOR_NCRISC)
     if (args.is_output_core == 1) {
         unified_kernels::setup_sharded_buffer(args.cb_q_in, args.DHt);
     }

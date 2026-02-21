@@ -633,9 +633,18 @@ class FlashMLADecode:
             ("mcast_semaphore_id", mcast_semaphore_id),
             ("k_page_size", k_page_size),
             ("k_num_pages", k_num_pages),
+            ("q_chunk_size_bytes", q_chunk_size_bytes),
+            ("full_grid_mcast_start_x", full_grid_mcast_start_core.x),
+            ("full_grid_mcast_start_y", full_grid_mcast_start_core.y),
+            ("full_grid_mcast_end_x", full_grid_mcast_end_core.x),
+            ("full_grid_mcast_end_y", full_grid_mcast_end_core.y),
+            ("full_grid_mcast_num_dests", full_grid_mcast_num_dests - 1),
+            ("q_input_mcast_semaphore_id", q_input_mcast_semaphore_id),
             ("ncrisc_brisc_sync_semaphore_id", ncrisc_brisc_sync_semaphore_id),
             ("receiver_ready_semaphore_id", receiver_ready_semaphore_id),
             ("cb_k_in", cb_k_in),
+            ("cb_q_in", cb_q_in),
+            ("cb_compute_in", cb_compute_in),
         ]
         # TensorAccessorArgs for K (indexed, starting at index 0)
         ncrisc_compile_time_args = list(get_tensor_accessor_args(kv_cache_tensor))
@@ -652,24 +661,15 @@ class FlashMLADecode:
             ("num_mcast_dests", num_mcast_dests),
             ("mcast_semaphore_id", mcast_semaphore_id),
             ("ncrisc_brisc_sync_semaphore_id", ncrisc_brisc_sync_semaphore_id),
-            ("q_chunk_size_bytes", q_chunk_size_bytes),
             ("k_page_size", k_page_size),
             ("k_num_pages", k_num_pages),
             ("num_tree_reduction_steps", grid.NUM_TREE_REDUCTION_STEPS),
             ("receiver_ready_semaphore_id", receiver_ready_semaphore_id),
-            ("q_input_mcast_semaphore_id", q_input_mcast_semaphore_id),
-            ("cb_q_in", cb_q_in),
-            ("cb_compute_in", cb_compute_in),
             ("cb_k_in", cb_k_in),
             ("cb_out_in", cb_out_in),
             ("cb_ms_in", cb_ms_in),
             ("cb_out_o", cb_out_o),
             ("cb_out_ms", cb_out_ms),
-            ("full_grid_mcast_start_x", full_grid_mcast_start_core.x),
-            ("full_grid_mcast_start_y", full_grid_mcast_start_core.y),
-            ("full_grid_mcast_end_x", full_grid_mcast_end_core.x),
-            ("full_grid_mcast_end_y", full_grid_mcast_end_core.y),
-            ("full_grid_mcast_num_dests", full_grid_mcast_num_dests - 1),
         ]
 
         # TRISC (compute) named compile-time args
@@ -844,6 +844,9 @@ class FlashMLADecode:
                         cur_batch,
                         core_num_in_reduce,
                         is_mcast_sender,
+                        is_output_core,
+                        output_core_noc_x,
+                        output_core_noc_y,
                         mcast_start_x,
                         mcast_start_y,
                         mcast_end_x,
@@ -861,13 +864,10 @@ class FlashMLADecode:
                 cur_batch,
                 core_num_in_reduce,
                 is_mcast_sender,
-                is_output_core,
                 mcast_start_x,
                 mcast_start_y,
                 mcast_end_x,
                 mcast_end_y,
-                output_core_noc_x,
-                output_core_noc_y,
             ]
             for role_code, partner_s_block_idx, partner_x, partner_y in tree_reduction_info:
                 brisc_args.extend([role_code, partner_s_block_idx, partner_x, partner_y])
