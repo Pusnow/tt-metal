@@ -253,7 +253,7 @@ class MoeRoutedExpertOp:
     def setup_dram_matmul(
         device,
         weights_tensor,
-        output_tensor,
+        output_tensor=None,
         working_buf_tensor=None,
         core_ranges=None,
         cb_in1_index=None,
@@ -265,6 +265,7 @@ class MoeRoutedExpertOp:
         Set up parameters and CB descriptors for a DRAM streaming matmul operation.
         When working_buf_tensor is None, CB in1 descriptor and buf_addr are deferred
         to the overlap function (backed by SDPA buffer instead).
+        When output_tensor is None, CB out descriptor is deferred to overlap function.
         """
         weights_tile = weights_tensor.get_tile()
         weights_shard_shape = weights_tensor.memory_config().shard_spec.shape
@@ -288,8 +289,9 @@ class MoeRoutedExpertOp:
             cb_in1_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_in1_index, working_buf_tensor)
             in1_buf_addr = working_buf_tensor.buffer_address()
 
-        # CB out: tensor-backed output
-        cb_out_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_out_index, output_tensor)
+        cb_out_descriptor = None
+        if output_tensor is not None:
+            cb_out_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_out_index, output_tensor)
 
         # subblock_w
         if fp32_dest_acc_en:
@@ -324,9 +326,6 @@ class MoeRoutedExpertOp:
 
     @staticmethod
     def setup_eltwise_mul(
-        in0_tensor,
-        in1_tensor,
-        out_tensor,
         cb_in0_index,
         cb_in1_index,
         cb_out_index,
@@ -334,10 +333,14 @@ class MoeRoutedExpertOp:
         cb_scalar_index,
         cb_scalar_src_index,
         scalar_src_tensor,
+        in0_tensor=None,
+        in1_tensor=None,
+        out_tensor=None,
         scalar_buf_tensor=None,
     ):
         """
         Set up parameters and CB descriptors for element-wise multiply with CB aliasing and scalar multiply.
+        When in0/in1/out tensors are None, their CB descriptors are deferred to the overlap function.
         When scalar_buf_tensor is None, the scalar CB descriptor is deferred to the overlap function.
         """
         M = 1
@@ -349,28 +352,29 @@ class MoeRoutedExpertOp:
         tile_16x16_size = TILE_16x16.get_tile_size(ttnn.bfloat16)
         tile_16x16_desc = ttnn.TileDescriptor(TILE_16x16)
 
-        # CB for in0: alias of in0_tensor with 16x16 tile format
-        cb_in0_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_in0_index, in0_tensor)
-        cb_in0_descriptor.total_size = mul_num_tiles * tile_16x16_size
-        cb_in0_descriptor.format_descriptors[0].tile = tile_16x16_desc
-        cb_in0_descriptor.format_descriptors[0].page_size = tile_16x16_size
+        cb_in0_descriptor = None
+        if in0_tensor is not None:
+            cb_in0_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_in0_index, in0_tensor)
+            cb_in0_descriptor.total_size = mul_num_tiles * tile_16x16_size
+            cb_in0_descriptor.format_descriptors[0].tile = tile_16x16_desc
+            cb_in0_descriptor.format_descriptors[0].page_size = tile_16x16_size
 
-        # CB for in1: alias of in1_tensor with 16x16 tile format
-        cb_in1_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_in1_index, in1_tensor)
-        cb_in1_descriptor.total_size = mul_num_tiles * tile_16x16_size
-        cb_in1_descriptor.format_descriptors[0].tile = tile_16x16_desc
-        cb_in1_descriptor.format_descriptors[0].page_size = tile_16x16_size
+        cb_in1_descriptor = None
+        if in1_tensor is not None:
+            cb_in1_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_in1_index, in1_tensor)
+            cb_in1_descriptor.total_size = mul_num_tiles * tile_16x16_size
+            cb_in1_descriptor.format_descriptors[0].tile = tile_16x16_desc
+            cb_in1_descriptor.format_descriptors[0].page_size = tile_16x16_size
 
-        # CB for out: output with 16x16 tile format (tensor-backed)
-        cb_out_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_out_index, out_tensor)
-        cb_out_descriptor.total_size = mul_num_tiles * tile_16x16_size
-        cb_out_descriptor.format_descriptors[0].tile = tile_16x16_desc
-        cb_out_descriptor.format_descriptors[0].page_size = tile_16x16_size
+        cb_out_descriptor = None
+        if out_tensor is not None:
+            cb_out_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_out_index, out_tensor)
+            cb_out_descriptor.total_size = mul_num_tiles * tile_16x16_size
+            cb_out_descriptor.format_descriptors[0].tile = tile_16x16_desc
+            cb_out_descriptor.format_descriptors[0].page_size = tile_16x16_size
 
-        # CB for scalar source: receives mcasted scalar (tensor-backed)
         cb_scalar_src_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_scalar_src_index, scalar_src_tensor)
 
-        # CB for scalar working buffer (may be None if backed by SDPA buffer)
         cb_scalar_descriptor = None
         if scalar_buf_tensor is not None:
             cb_scalar_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_scalar_index, scalar_buf_tensor)
@@ -668,7 +672,6 @@ class MoeRoutedExpertOp:
         input_tensor,
         mcast_output_tensor,
         gate_mm_weights_tensor,
-        gate_mm_output_tensor,
         gate_input_tensor,
         gate_bias_tensor,
         gate_indices_tensor,
@@ -677,18 +680,13 @@ class MoeRoutedExpertOp:
         expert_index_tensor,
         expert_scale_tensor,
         gate_proj_weights_tensor,
-        gate_proj_output_tensor,
         up_proj_weights_tensor,
-        up_proj_mm_out_tensor,
-        fused_output_tensor,
         down_proj_gather_output_tensor,
-        down_proj_mcast_output_tensor,
         down_proj_weights_tensor,
         down_proj_output_tensor,
         fused_add_tensor,
         final_output_tensor,
         shared_residual_mcast_src_tensor,
-        shared_residual_mcast_dst_tensor,
         rmsnorm_gamma_tensor,
         epsilon=1e-6,
         use_hardcoded_expert_index=False,
@@ -728,8 +726,9 @@ class MoeRoutedExpertOp:
         mesh_rows, mesh_cols = mesh_shape[0], mesh_shape[1]
         device = ttnn.get_device_tensors(input_tensor)[0].device()
 
-        # Core grids
-        gate_proj_core_ranges = gate_proj_output_tensor.memory_config().shard_spec.grid
+        # Core grids — derive from device directly (same as test)
+        gate_proj_worker_cores = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
+        gate_proj_core_ranges = ttnn.CoreRangeSet([ttnn.CoreRange(core, core) for core in gate_proj_worker_cores])
         mcast_grid = mcast_output_tensor.memory_config().shard_spec.grid
         num_gate_proj_cores = gate_proj_core_ranges.num_cores()
 
@@ -815,7 +814,7 @@ class MoeRoutedExpertOp:
             src_cb=residual_mcast_src_cb,
             src_tensor=shared_residual_mcast_src_tensor,
             dst_cb=residual_mcast_dst_cb,
-            dst_tensor=shared_residual_mcast_dst_tensor,
+            dst_tensor=None,
             sender_semaphore_id=mcast_data_sender_semaphore_id,
             receiver_semaphore_id=residual_mcast_receiver_semaphore_id,
             data_size_bytes=residual_mcast_data_size_bytes,
@@ -869,7 +868,6 @@ class MoeRoutedExpertOp:
             in1_cb=gate_mm_weights_cb,
             out_cb=gate_mm_output_cb,
             weights_tensor=gate_mm_weights_tensor,
-            output_tensor=gate_mm_output_tensor,
             k_num_tiles=num_tiles_k,
             fused_activation=MoeRoutedExpertOp.ACTIVATION_SIGMOID,
         )
@@ -880,7 +878,7 @@ class MoeRoutedExpertOp:
         # ==================================================================
         # Gate MM Gather
         # ==================================================================
-        gate_mm_output_tile = gate_mm_output_tensor.get_tile()
+        gate_mm_output_tile = ttnn.Tile([1, 32])
         gate_mm_output_tile_size = gate_mm_output_tile.get_tile_size(data_format)
         gate_mm_gather_data_size_bytes = gate_mm_params["out_w"] * gate_mm_output_tile_size
 
@@ -943,7 +941,6 @@ class MoeRoutedExpertOp:
         gate_proj_params = MoeRoutedExpertOp.setup_dram_matmul(
             device=device,
             weights_tensor=gate_proj_weights_tensor,
-            output_tensor=gate_proj_output_tensor,
             core_ranges=gate_proj_core_ranges,
             cb_in1_index=gate_proj_cb_in1,
             cb_out_index=gate_proj_cb_out,
@@ -957,7 +954,6 @@ class MoeRoutedExpertOp:
         up_proj_params = MoeRoutedExpertOp.setup_dram_matmul(
             device=device,
             weights_tensor=up_proj_weights_tensor,
-            output_tensor=up_proj_mm_out_tensor,
             core_ranges=gate_proj_core_ranges,
             cb_in1_index=up_proj_cb_in1,
             cb_out_index=up_proj_cb_mm_out,
@@ -969,9 +965,6 @@ class MoeRoutedExpertOp:
         # Eltwise Mul: silu(gate_proj) * up_proj * expert_scale
         # ==================================================================
         mul_params = MoeRoutedExpertOp.setup_eltwise_mul(
-            in0_tensor=up_proj_mm_out_tensor,
-            in1_tensor=gate_proj_output_tensor,
-            out_tensor=fused_output_tensor,
             cb_in0_index=mul_cb_in0,
             cb_in1_index=mul_cb_in1,
             cb_out_index=mul_cb_out,
@@ -1017,7 +1010,7 @@ class MoeRoutedExpertOp:
             src_cb=down_proj_gather_dst_cb,
             src_tensor=down_proj_gather_output_tensor,
             dst_cb=down_proj_mcast_dst_cb,
-            dst_tensor=down_proj_mcast_output_tensor,
+            dst_tensor=None,
             sender_semaphore_id=mcast_data_sender_semaphore_id,
             receiver_semaphore_id=down_proj_mcast_receiver_semaphore_id,
             data_size_bytes=down_proj_mcast_data_size_bytes,
@@ -1739,7 +1732,6 @@ class MoeSharedExpertOp:
     @staticmethod
     def setup_kn_sliced_matmul(
         weights_tensor,
-        output_tensor,
         cb_weights_index,
         cb_out_index,
         num_tiles_k,
@@ -1751,10 +1743,10 @@ class MoeSharedExpertOp:
 
         Each core holds a shard of shape [K/k_parallel, N/n_parallel] of the weight matrix.
         Each core computes: activation[k_offset:k_offset+k_per_core] @ weights_shard → 1 output tile.
+        CB output descriptor is created by the overlap function.
 
         Args:
             weights_tensor: Gate/Up weights tensor (HEIGHT_SHARDED on K*N compute cores)
-            output_tensor: Matmul output tensor (HEIGHT_SHARDED on K*N compute cores, 1 tile per core)
             cb_weights_index: CB index for weights
             cb_out_index: CB index for output
             num_tiles_k: Total K dimension in tiles
@@ -1767,21 +1759,20 @@ class MoeSharedExpertOp:
             - act_total_tiles: Total activation tiles (= num_tiles_k)
             - weights_num_pages: Pages in weights CB per core (= k_per_core)
             - cb_weights_descriptor: CB descriptor for weights (tensor-backed)
-            - cb_out_descriptor: CB descriptor for output (tensor-backed)
+            - cb_out_descriptor: None (set by overlap function)
         """
         k_per_core = num_tiles_k // k_parallel
         act_total_tiles = num_tiles_k
         weights_num_pages = k_per_core
 
         cb_weights_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_weights_index, weights_tensor)
-        cb_out_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_out_index, output_tensor)
 
         return {
             "k_per_core": k_per_core,
             "act_total_tiles": act_total_tiles,
             "weights_num_pages": weights_num_pages,
             "cb_weights_descriptor": cb_weights_descriptor,
-            "cb_out_descriptor": cb_out_descriptor,
+            "cb_out_descriptor": None,
         }
 
     @staticmethod
@@ -1847,17 +1838,24 @@ class MoeSharedExpertOp:
         mcast_src_num_pages = 1
         reduce_tile_size = face_tile_size
 
-        # CB descriptors with face-view aliasing
-        cb_group1_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_group1_index, group1_tensor)
-        cb_group1_descriptor.format_descriptors[0].tile = face_tile_desc
-        cb_group1_descriptor.format_descriptors[0].page_size = face_tile_size
+        cb_group1_descriptor = None
+        if group1_tensor is not None:
+            cb_group1_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_group1_index, group1_tensor)
+            cb_group1_descriptor.format_descriptors[0].tile = face_tile_desc
+            cb_group1_descriptor.format_descriptors[0].page_size = face_tile_size
 
-        cb_group2_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_group2_index, group2_tensor)
-        cb_group2_descriptor.format_descriptors[0].tile = face_tile_desc
-        cb_group2_descriptor.format_descriptors[0].page_size = face_tile_size
+        cb_group2_descriptor = None
+        if group2_tensor is not None:
+            cb_group2_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_group2_index, group2_tensor)
+            cb_group2_descriptor.format_descriptors[0].tile = face_tile_desc
+            cb_group2_descriptor.format_descriptors[0].page_size = face_tile_size
 
-        cb_intermed_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_intermed_index, intermed_tensor)
-        cb_out_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_out_index, output_tensor)
+        cb_intermed_descriptor = None
+        if intermed_tensor is not None:
+            cb_intermed_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_intermed_index, intermed_tensor)
+        cb_out_descriptor = None
+        if output_tensor is not None:
+            cb_out_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_out_index, output_tensor)
 
         return {
             "tiles_per_k": tiles_per_k,
@@ -1877,7 +1875,6 @@ class MoeSharedExpertOp:
 
     @staticmethod
     def setup_residual_add(
-        output_tensor,
         cb_out_index,
         num_matmul_cores,
         out_w_per_core,
@@ -1887,9 +1884,9 @@ class MoeSharedExpertOp:
 
         A simple element-wise add where both operands are already present on
         each core (matmul output and mcasted residual).
+        CB descriptor is created in _overlap_cbs_with_sdpa_buffer.
 
         Args:
-            output_tensor: Output tensor for residual add (WIDTH_SHARDED on matmul cores)
             cb_out_index: CB index for output
             num_matmul_cores: Number of matmul cores performing the add
             out_w_per_core: Output width per core in tiles
@@ -1898,14 +1895,12 @@ class MoeSharedExpertOp:
             dict with:
             - out_cb: Output CB index
             - total_in1_tiles: Total residual tiles across all cores
-            - cb_out_descriptor: CB descriptor for output (tensor-backed)
+            - cb_out_descriptor: None (set by overlap function)
         """
-        cb_out_descriptor = ttnn.cb_descriptor_from_sharded_tensor(cb_out_index, output_tensor)
-
         return {
             "out_cb": cb_out_index,
             "total_in1_tiles": num_matmul_cores * out_w_per_core,
-            "cb_out_descriptor": cb_out_descriptor,
+            "cb_out_descriptor": None,
         }
 
     @staticmethod
@@ -1993,13 +1988,6 @@ class MoeSharedExpertOp:
         shared_down_mcast_dst_tensor,
         shared_down_weights_tensor,
         shared_output_tensor,
-        shared_ag_gather_dst_tensor,
-        shared_bg_gather_dst_tensor,
-        shared_gu_out_tensor,
-        shared_intermed_tensor,
-        shared_down_mcast_src_tensor,
-        shared_down_matmul_out_tensor,
-        shared_residual_add_out_tensor,
         num_tiles_k,
         tile_1x32_size,
         data_format,
@@ -2031,13 +2019,6 @@ class MoeSharedExpertOp:
             shared_down_mcast_dst_tensor: Destination tensor for down mcast (on mcast grid)
             shared_down_weights_tensor: Down projection weights tensor
             shared_output_tensor: Output tensor for shared expert
-            shared_ag_gather_dst_tensor: Tensor-backed CB for gate gather destination (sender core)
-            shared_bg_gather_dst_tensor: Tensor-backed CB for up gather destination (sender core)
-            shared_gu_out_tensor: Tensor-backed CB for gate/up matmul output (128 compute cores)
-            shared_intermed_tensor: Tensor-backed CB for gated reduce intermediate (sender core)
-            shared_down_mcast_src_tensor: Tensor-backed CB for gated reduce output / down mcast source (sender core)
-            shared_down_matmul_out_tensor: Tensor-backed CB for down proj matmul output (112 matmul cores)
-            shared_residual_add_out_tensor: Tensor-backed CB for residual add output (112 matmul cores)
             num_tiles_k: Number of K tiles (from routed expert context)
             tile_1x32_size: Size of a 1x32 tile in bytes
             data_format: Data format (dtype)
@@ -2101,17 +2082,16 @@ class MoeSharedExpertOp:
         gather_dest_noc_core = device.worker_core_from_logical_core(sender_core)
 
         # ==================================================================
-        # Gather destination addresses (from tensor-backed CBs)
+        # Gather destination addresses (set by _overlap_cbs_with_sdpa_buffer)
         # ==================================================================
-        ag_receiver_data_addr = shared_ag_gather_dst_tensor.buffer_address()
-        bg_receiver_data_addr = shared_bg_gather_dst_tensor.buffer_address()
+        ag_receiver_data_addr = 0
+        bg_receiver_data_addr = 0
 
         # ==================================================================
         # Setup APIs — KN-sliced matmul and gated reduce
         # ==================================================================
         gu_matmul_params = MoeSharedExpertOp.setup_kn_sliced_matmul(
             weights_tensor=shared_gate_up_weights_tensor,
-            output_tensor=shared_gu_out_tensor,
             cb_weights_index=shared_gu_weights_cb,
             cb_out_index=shared_gu_out_cb,
             num_tiles_k=num_tiles_k,
@@ -2120,10 +2100,10 @@ class MoeSharedExpertOp:
         )
 
         gated_reduce_params = MoeSharedExpertOp.setup_gated_reduce(
-            group1_tensor=shared_ag_gather_dst_tensor,
-            group2_tensor=shared_bg_gather_dst_tensor,
-            intermed_tensor=shared_intermed_tensor,
-            output_tensor=shared_down_mcast_src_tensor,
+            group1_tensor=None,
+            group2_tensor=None,
+            intermed_tensor=None,
+            output_tensor=None,
             cb_group1_index=shared_group1_cb,
             cb_group2_index=shared_group2_cb,
             cb_intermed_index=shared_intermed_cb,
@@ -2146,12 +2126,13 @@ class MoeSharedExpertOp:
             sender_core=sender_core,
             mcast_grid=shared_down_mcast_dst_tensor.memory_config().shard_spec.grid,
             src_cb=shared_mcast_src_cb,
-            src_tensor=shared_down_mcast_src_tensor,
+            src_tensor=None,
             dst_cb=shared_down_mcast_dst_cb,
             dst_tensor=shared_down_mcast_dst_tensor,
             sender_semaphore_id=shared_mcast_sender_semaphore_id,
             receiver_semaphore_id=shared_mcast_receiver_semaphore_id,
             data_size_bytes=down_mcast_data_size_bytes,
+            src_num_pages=mcast_src_num_pages,
         )
 
         # ==================================================================
@@ -2164,15 +2145,13 @@ class MoeSharedExpertOp:
             in1_cb=shared_down_matmul_in1_cb,
             out_cb=shared_down_matmul_out_cb,
             weights_tensor=shared_down_weights_tensor,
-            output_tensor=shared_down_matmul_out_tensor,
-            k_num_tiles=n_parallel,  # K_down_tiles = n_parallel
+            k_num_tiles=n_parallel,
         )
 
         # ==================================================================
         # Residual Add (matmul_out + residual → residual_add_out on 112 cores)
         # ==================================================================
         residual_add_params = MoeSharedExpertOp.setup_residual_add(
-            output_tensor=shared_residual_add_out_tensor,
             cb_out_index=shared_residual_add_out_cb,
             num_matmul_cores=DownProj.NUM_MATMUL_CORES,
             out_w_per_core=down_matmul_params["out_w"],
@@ -2253,8 +2232,8 @@ class MoeSharedExpertOp:
             output_mcast_sender_semaphore_id=output_mcast_sender_semaphore_id,
             output_mcast_receiver_semaphore_id=output_mcast_receiver_semaphore_id,
             # Keep-alive tensors
-            ag_dummy_tensor=shared_ag_gather_dst_tensor,
-            bg_dummy_tensor=shared_bg_gather_dst_tensor,
+            ag_dummy_tensor=None,
+            bg_dummy_tensor=None,
             ag_receiver_data_addr=ag_receiver_data_addr,
             bg_receiver_data_addr=bg_receiver_data_addr,
             down_mcast_dst_dummy_tensor=shared_down_mcast_dst_tensor,
@@ -2549,6 +2528,7 @@ class MoeOp:
         sender_semaphore_id,
         receiver_semaphore_id,
         data_size_bytes,
+        src_num_pages=None,
     ):
         """
         Set up parameters for a multicast operation.
@@ -2560,43 +2540,42 @@ class MoeOp:
             sender_core: Logical CoreCoord of the sender (single core)
             mcast_grid: CoreRangeSet of destination cores (rectangular grid)
             src_cb: Source CB index on sender core
-            src_tensor: Source tensor on sender core (for num_pages calculation)
+            src_tensor: Source tensor on sender core (for num_pages calculation), or None if src_num_pages is provided
             dst_cb: Destination CB index on receiver cores
             dst_tensor: Destination tensor on receiver cores (for CB descriptor)
             sender_semaphore_id: Semaphore ID for sender
             receiver_semaphore_id: Semaphore ID for receivers
             data_size_bytes: Total data size to mcast in bytes
+            src_num_pages: Number of source pages (if provided, src_tensor is not used for this)
 
         Returns:
             Dictionary with mcast parameters for compile-time args
         """
-        # Get mcast grid bounds
         mcast_ranges = list(mcast_grid.ranges())
-        mcast_grid_range = mcast_ranges[0]  # Single rectangular range
+        mcast_grid_range = mcast_ranges[0]
         mcast_grid_start = mcast_grid_range.start
         mcast_grid_end = mcast_grid_range.end
 
-        # Get NOC coordinates for mcast destination
         dest_noc_start_core = device.worker_core_from_logical_core(mcast_grid_start)
         dest_noc_end_core = device.worker_core_from_logical_core(mcast_grid_end)
 
-        # Calculate number of cores in mcast grid
         num_cores = (mcast_grid_end.x - mcast_grid_start.x + 1) * (mcast_grid_end.y - mcast_grid_start.y + 1)
 
-        # Check if sender is part of receiver grid
         sender_core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(sender_core, sender_core)])
         is_sender_part_of_receiver_grid = mcast_grid.contains(sender_core_grid)
 
-        # Calculate num_pages from source tensor shard shape
-        src_shard_shape = src_tensor.memory_config().shard_spec.shape
-        src_tile = src_tensor.get_tile()
-        src_num_pages = (src_shard_shape[0] * src_shard_shape[1]) // (src_tile.tile_shape[0] * src_tile.tile_shape[1])
+        if src_num_pages is None:
+            src_shard_shape = src_tensor.memory_config().shard_spec.shape
+            src_tile = src_tensor.get_tile()
+            src_num_pages = (src_shard_shape[0] * src_shard_shape[1]) // (
+                src_tile.tile_shape[0] * src_tile.tile_shape[1]
+            )
 
-        # CB descriptor for destination
-        dst_cb_descriptor = ttnn.cb_descriptor_from_sharded_tensor(dst_cb, dst_tensor)
+        dst_cb_descriptor = None
+        if dst_tensor is not None:
+            dst_cb_descriptor = ttnn.cb_descriptor_from_sharded_tensor(dst_cb, dst_tensor)
 
         return {
-            # Sender args (BRISC)
             "dest_noc_start_x": dest_noc_start_core.x,
             "dest_noc_start_y": dest_noc_start_core.y,
             "dest_noc_end_x": dest_noc_end_core.x,
@@ -2608,10 +2587,8 @@ class MoeOp:
             "src_cb": src_cb,
             "src_num_pages": src_num_pages,
             "is_sender_part_of_receiver_grid": is_sender_part_of_receiver_grid,
-            # Receiver args (NCRISC)
             "dst_cb": dst_cb,
-            "dst_num_pages": src_num_pages,  # Same as src_num_pages
-            # CB descriptor
+            "dst_num_pages": src_num_pages,
             "dst_cb_descriptor": dst_cb_descriptor,
         }
 
@@ -2709,8 +2686,8 @@ class MoeOp:
         in1_cb,
         out_cb,
         weights_tensor,
-        output_tensor,
-        k_num_tiles,
+        output_tensor=None,
+        k_num_tiles=0,
         fused_activation=0,
     ):
         """
@@ -2724,39 +2701,35 @@ class MoeOp:
             in1_cb: Weights CB index
             out_cb: Output CB index
             weights_tensor: Weight tensor (WIDTH_SHARDED in L1)
-            output_tensor: Output tensor (WIDTH_SHARDED in L1)
+            output_tensor: Output tensor (WIDTH_SHARDED in L1), or None if CB descriptor
+                           will be created by the overlap function.
             k_num_tiles: K dimension in tiles
             fused_activation: Activation to fuse (0=none, 1=sigmoid, 2=silu)
 
         Returns:
             Dictionary with matmul parameters and CB descriptors
         """
-        # Get per-core output width in tiles from weights tensor
         weights_tile = weights_tensor.get_tile()
         weights_shard_shape = weights_tensor.memory_config().shard_spec.shape
         weights_shard_width = weights_shard_shape[1]
         out_w = weights_shard_width // weights_tile.tile_shape[1]
 
-        # Get core grid from weights tensor
         core_grid = weights_tensor.memory_config().shard_spec.grid
 
-        # CB descriptors
         weights_cb_descriptor = ttnn.cb_descriptor_from_sharded_tensor(in1_cb, weights_tensor)
-        output_cb_descriptor = ttnn.cb_descriptor_from_sharded_tensor(out_cb, output_tensor)
+        output_cb_descriptor = None
+        if output_tensor is not None:
+            output_cb_descriptor = ttnn.cb_descriptor_from_sharded_tensor(out_cb, output_tensor)
 
         return {
-            # CB indices
             "in0_cb": in0_cb,
             "in1_cb": in1_cb,
             "out_cb": out_cb,
-            # Matmul parameters
             "k_num_tiles": k_num_tiles,
             "out_w": out_w,
             "fused_activation": fused_activation,
-            # Core grid
             "core_grid": core_grid,
             "num_cores": core_grid.num_cores(),
-            # CB descriptors
             "weights_cb_descriptor": weights_cb_descriptor,
             "output_cb_descriptor": output_cb_descriptor,
         }
@@ -2842,7 +2815,6 @@ class MoeOp:
         )
 
     # Starting address offset within sdpa_kv_cache_buffer for MOE CBs.
-    # Post-SDPA CBs occupy offsets [0, 45504); MOE CBs start immediately after.
     @staticmethod
     def _overlap_cbs_with_sdpa_buffer(routed_ctx, shared_ctx, sdpa_kv_cache_buffer, sdpa_out_interm_buffer):
         """
@@ -2862,108 +2834,242 @@ class MoeOp:
         out_addr = out_buf.buffer_address()
         out_offset = 0
 
-        def _overlap_kv(cb_id, original):
-            nonlocal kv_offset
-            desc = ttnn.cb_descriptor_from_sharded_tensor(
-                cb_id,
-                kv_buf,
-                address_offset=kv_offset,
-                total_size=original.total_size,
-            )
-            desc.format_descriptors = original.format_descriptors
-            kv_offset += original.total_size
-            return desc
-
-        def _overlap_kv_at(cb_id, original, fixed_offset):
-            desc = ttnn.cb_descriptor_from_sharded_tensor(
-                cb_id,
-                kv_buf,
-                address_offset=fixed_offset,
-                total_size=original.total_size,
-            )
-            desc.format_descriptors = original.format_descriptors
-            return desc
-
-        def _overlap_out(cb_id, original):
-            nonlocal out_offset
-            desc = ttnn.cb_descriptor_from_sharded_tensor(
-                cb_id,
-                out_buf,
-                address_offset=out_offset,
-                total_size=original.total_size,
-            )
-            desc.format_descriptors = original.format_descriptors
-            out_offset += original.total_size
-            return desc
-
         # ── Routed Expert CBs → sdpa_kv_cache_buffer ──
 
-        # CB 0: rmsnorm_output
-        routed_ctx.rmsnorm_output_cb_descriptor = _overlap_kv(
-            routed_ctx.rmsnorm_output_cb, routed_ctx.rmsnorm_output_cb_descriptor
+        # CB 0: rmsnorm_output (total_size=14336, page_size=2048, tile=32x32, bfloat16)
+        cb0_cb_id = routed_ctx.rmsnorm_output_cb
+        cb0_total_size = 14336
+        cb0_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb0_cb_id,
+            kv_buf,
+            address_offset=kv_offset,
+            total_size=cb0_total_size,
         )
-
-        # CB 1: gate_mm_input (mcast dst)
-        routed_ctx.gate_mm_input_cb_descriptor = _overlap_kv(
-            routed_ctx.gate_mm_input_cb, routed_ctx.gate_mm_input_cb_descriptor
+        cb0_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb0_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=2048,
+            tile=ttnn.TileDescriptor(ttnn.Tile([32, 32])),
         )
+        cb0_desc.format_descriptors = [cb0_fmt]
+        routed_ctx.rmsnorm_output_cb_descriptor = cb0_desc
+        kv_offset += cb0_total_size
 
-        # CB 3: gate_mm_output
-        routed_ctx.gate_mm_params["output_cb_descriptor"] = _overlap_kv(
-            routed_ctx.gate_mm_output_cb, routed_ctx.gate_mm_params["output_cb_descriptor"]
+        # CB 1: gate_mm_input (total_size=14336, page_size=64, tile=1x32, bfloat16)
+        cb1_cb_id = routed_ctx.gate_mm_input_cb
+        cb1_total_size = 14336
+        cb1_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb1_cb_id,
+            kv_buf,
+            address_offset=kv_offset,
+            total_size=cb1_total_size,
         )
+        cb1_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb1_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=64,
+            tile=ttnn.TileDescriptor(ttnn.Tile([1, 32])),
+        )
+        cb1_desc.format_descriptors = [cb1_fmt]
+        routed_ctx.gate_mm_input_cb_descriptor = cb1_desc
+        kv_offset += cb1_total_size
 
-        # CB 4: gate_input (gate_mm gather dst)
+        # CB 3: gate_mm_output (total_size=64, page_size=64, tile=1x32, bfloat16)
+        cb3_cb_id = routed_ctx.gate_mm_output_cb
+        cb3_total_size = 64
+        cb3_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb3_cb_id,
+            kv_buf,
+            address_offset=kv_offset,
+            total_size=cb3_total_size,
+        )
+        cb3_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb3_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=64,
+            tile=ttnn.TileDescriptor(ttnn.Tile([1, 32])),
+        )
+        cb3_desc.format_descriptors = [cb3_fmt]
+        routed_ctx.gate_mm_params["output_cb_descriptor"] = cb3_desc
+        kv_offset += cb3_total_size
+
+        # CB 4: gate_input (total_size=512, page_size=512, tile=16x16, bfloat16)
         cb4_offset = kv_offset
-        routed_ctx.gate_params["input_cb_descriptor"] = _overlap_kv(
-            routed_ctx.gate_input_cb, routed_ctx.gate_params["input_cb_descriptor"]
+        cb4_cb_id = routed_ctx.gate_input_cb
+        cb4_total_size = 512
+        cb4_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb4_cb_id,
+            kv_buf,
+            address_offset=kv_offset,
+            total_size=cb4_total_size,
         )
+        cb4_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb4_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=512,
+            tile=ttnn.TileDescriptor(ttnn.Tile([16, 16])),
+        )
+        cb4_desc.format_descriptors = [cb4_fmt]
+        routed_ctx.gate_params["input_cb_descriptor"] = cb4_desc
+        kv_offset += cb4_total_size
         routed_ctx.gate_mm_gather_params["receiver_data_addr"] = kv_addr + cb4_offset
 
-        # CB 10: expert_index (index mcast dst)
-        routed_ctx.gate_proj_cb_index_descriptor = _overlap_kv(
-            routed_ctx.gate_proj_cb_index, routed_ctx.gate_proj_cb_index_descriptor
+        # CB 10: expert_index (total_size=32, page_size=32, tile=1x16, bfloat16)
+        cb10_cb_id = routed_ctx.gate_proj_cb_index
+        cb10_total_size = 32
+        cb10_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb10_cb_id,
+            kv_buf,
+            address_offset=kv_offset,
+            total_size=cb10_total_size,
         )
+        cb10_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb10_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=32,
+            tile=ttnn.TileDescriptor(ttnn.Tile([1, 16])),
+        )
+        cb10_desc.format_descriptors = [cb10_fmt]
+        routed_ctx.gate_proj_cb_index_descriptor = cb10_desc
+        kv_offset += cb10_total_size
 
-        # CB 11: gate_proj_output (aliases CB 14)
+        # CB 11: gate_proj_output (aliases CB 14) — hardcoded descriptor
         cb11_offset = kv_offset
-        routed_ctx.gate_proj_params["cb_out_descriptor"] = _overlap_kv(
-            routed_ctx.gate_proj_cb_out, routed_ctx.gate_proj_params["cb_out_descriptor"]
+        cb11_cb_id = routed_ctx.gate_proj_cb_out
+        cb11_total_size = 512
+        cb11_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb11_cb_id,
+            kv_buf,
+            address_offset=kv_offset,
+            total_size=cb11_total_size,
         )
+        cb11_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb11_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=64,
+            tile=ttnn.TileDescriptor(ttnn.Tile([1, 32])),
+        )
+        cb11_desc.format_descriptors = [cb11_fmt]
+        routed_ctx.gate_proj_params["cb_out_descriptor"] = cb11_desc
+        kv_offset += cb11_total_size
 
-        # CB 12: up_proj_mm_out (aliases CB 13)
+        # CB 12: up_proj_mm_out (aliases CB 13) — hardcoded descriptor
         cb12_offset = kv_offset
-        routed_ctx.up_proj_params["cb_out_descriptor"] = _overlap_kv(
-            routed_ctx.up_proj_cb_mm_out, routed_ctx.up_proj_params["cb_out_descriptor"]
+        cb12_cb_id = routed_ctx.up_proj_cb_mm_out
+        cb12_total_size = 512
+        cb12_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb12_cb_id,
+            kv_buf,
+            address_offset=kv_offset,
+            total_size=cb12_total_size,
         )
-
-        # CB 15: mul_out (fused output)
-        routed_ctx.mul_params["cb_out_descriptor"] = _overlap_kv(
-            routed_ctx.mul_cb_out, routed_ctx.mul_params["cb_out_descriptor"]
+        cb12_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb12_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=64,
+            tile=ttnn.TileDescriptor(ttnn.Tile([1, 32])),
         )
+        cb12_desc.format_descriptors = [cb12_fmt]
+        routed_ctx.up_proj_params["cb_out_descriptor"] = cb12_desc
+        kv_offset += cb12_total_size
 
-        # CB 16: down_proj_gather_dst (gather dst)
+        # CB 15: mul_out (fused output) — hardcoded descriptor
+        cb15_cb_id = routed_ctx.mul_cb_out
+        cb15_total_size = 512
+        cb15_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb15_cb_id,
+            kv_buf,
+            address_offset=kv_offset,
+            total_size=cb15_total_size,
+        )
+        cb15_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb15_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=512,
+            tile=ttnn.TileDescriptor(ttnn.Tile([16, 16])),
+        )
+        cb15_desc.format_descriptors = [cb15_fmt]
+        routed_ctx.mul_params["cb_out_descriptor"] = cb15_desc
+        kv_offset += cb15_total_size
+
+        # CB 16: down_proj_gather_dst (total_size=4096, page_size=64, tile=1x32, bfloat16)
         cb16_offset = kv_offset
-        routed_ctx.down_proj_gather_params["dst_cb_descriptor"] = _overlap_kv(
-            routed_ctx.down_proj_gather_dst_cb, routed_ctx.down_proj_gather_params["dst_cb_descriptor"]
+        cb16_cb_id = routed_ctx.down_proj_gather_dst_cb
+        cb16_total_size = 4096
+        cb16_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb16_cb_id,
+            kv_buf,
+            address_offset=kv_offset,
+            total_size=cb16_total_size,
         )
+        cb16_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb16_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=64,
+            tile=ttnn.TileDescriptor(ttnn.Tile([1, 32])),
+        )
+        cb16_desc.format_descriptors = [cb16_fmt]
+        routed_ctx.down_proj_gather_params["dst_cb_descriptor"] = cb16_desc
+        kv_offset += cb16_total_size
         routed_ctx.down_proj_gather_params["receiver_data_addr"] = kv_addr + cb16_offset
 
-        # CB 17: down_proj_mcast_dst (mcast dst)
-        routed_ctx.down_proj_mcast_params["dst_cb_descriptor"] = _overlap_kv(
-            routed_ctx.down_proj_mcast_dst_cb, routed_ctx.down_proj_mcast_params["dst_cb_descriptor"]
+        # CB 17: down_proj_mcast_dst (total_size=4096, page_size=64, tile=1x32, bfloat16)
+        cb17_cb_id = routed_ctx.down_proj_mcast_dst_cb
+        cb17_total_size = 4096
+        cb17_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb17_cb_id,
+            kv_buf,
+            address_offset=kv_offset,
+            total_size=cb17_total_size,
         )
+        cb17_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb17_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=64,
+            tile=ttnn.TileDescriptor(ttnn.Tile([1, 32])),
+        )
+        cb17_desc.format_descriptors = [cb17_fmt]
+        routed_ctx.down_proj_mcast_params["dst_cb_descriptor"] = cb17_desc
+        kv_offset += cb17_total_size
 
-        # CB 19: down_proj_output (aliases CB 22)
+        # CB 19: down_proj_output (total_size=1792, page_size=64, tile=1x32, bfloat16)
         cb19_offset = kv_offset
-        routed_ctx.down_proj_params["cb_out_descriptor"] = _overlap_kv(
-            routed_ctx.down_proj_cb_out, routed_ctx.down_proj_params["cb_out_descriptor"]
+        cb19_cb_id = routed_ctx.down_proj_cb_out
+        cb19_total_size = 1792
+        cb19_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb19_cb_id,
+            kv_buf,
+            address_offset=kv_offset,
+            total_size=cb19_total_size,
         )
+        cb19_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb19_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=64,
+            tile=ttnn.TileDescriptor(ttnn.Tile([1, 32])),
+        )
+        cb19_desc.format_descriptors = [cb19_fmt]
+        routed_ctx.down_proj_params["cb_out_descriptor"] = cb19_desc
+        kv_offset += cb19_total_size
 
-        # CB 20: expert_scale (scale mcast dst)
-        routed_ctx.mul_params["cb_scalar_src_descriptor"] = _overlap_kv(
-            routed_ctx.mul_cb_scalar_src, routed_ctx.mul_params["cb_scalar_src_descriptor"]
+        # CB 20: expert_scale (total_size=32, page_size=32, tile=1x16, bfloat16)
+        cb20_cb_id = routed_ctx.mul_cb_scalar_src
+        cb20_total_size = 32
+        cb20_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb20_cb_id,
+            kv_buf,
+            address_offset=kv_offset,
+            total_size=cb20_total_size,
         )
+        cb20_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb20_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=32,
+            tile=ttnn.TileDescriptor(ttnn.Tile([1, 16])),
+        )
+        cb20_desc.format_descriptors = [cb20_fmt]
+        routed_ctx.mul_params["cb_scalar_src_descriptor"] = cb20_desc
+        kv_offset += cb20_total_size
 
         # CB 21: scalar working buffer
         TILE_16x16 = ttnn.Tile((16, 16))
@@ -2986,10 +3092,24 @@ class MoeOp:
         routed_ctx.mul_params["cb_scalar_descriptor"] = cb21_desc
         kv_offset += scalar_total_size
 
-        # CB 23: add_cb_in1 (shared expert output mcast dst)
-        routed_ctx.add_params["cb_in1_descriptor"] = _overlap_kv(
-            routed_ctx.add_cb_in1, routed_ctx.add_params["cb_in1_descriptor"]
+        # CB 23: add_cb_in1 (total_size=14336, page_size=1792, tile=32x32, bfloat16)
+        cb23_cb_id = routed_ctx.add_cb_in1
+        cb23_total_size = 14336
+        cb23_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb23_cb_id,
+            kv_buf,
+            address_offset=kv_offset,
+            total_size=cb23_total_size,
         )
+        cb23_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb23_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=1792,
+            tile=ttnn.TileDescriptor(ttnn.Tile([32, 32])),
+        )
+        cb23_desc.format_descriptors = [cb23_fmt]
+        routed_ctx.add_params["cb_in1_descriptor"] = cb23_desc
+        kv_offset += cb23_total_size
 
         # ── CB 9/18: DRAM matmul in1 (gate/up_proj and down_proj share same offset) ──
         gate_proj_params = routed_ctx.gate_proj_params
@@ -3042,80 +3162,243 @@ class MoeOp:
 
         # ── Shared Expert CBs → sdpa_kv_cache_buffer (continued) ──
 
-        # CB 29: shared_gu_out
-        shared_ctx.gu_matmul_params["cb_out_descriptor"] = _overlap_kv(
-            shared_ctx.gu_out_cb, shared_ctx.gu_matmul_params["cb_out_descriptor"]
+        # CB 29: shared_gu_out (total_size=64, page_size=64, tile=1x32, bfloat16)
+        cb29_cb_id = shared_ctx.gu_out_cb
+        cb29_total_size = 64
+        cb29_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb29_cb_id,
+            kv_buf,
+            address_offset=kv_offset,
+            total_size=cb29_total_size,
         )
+        cb29_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb29_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=64,
+            tile=ttnn.TileDescriptor(ttnn.Tile([1, 32])),
+        )
+        cb29_desc.format_descriptors = [cb29_fmt]
+        shared_ctx.gu_matmul_params["cb_out_descriptor"] = cb29_desc
+        kv_offset += cb29_total_size
 
-        # CB 32: shared_intermed
-        shared_ctx.gated_reduce_params["cb_intermed_descriptor"] = _overlap_kv(
-            shared_ctx.intermed_cb, shared_ctx.gated_reduce_params["cb_intermed_descriptor"]
+        # CB 32: shared_intermed (total_size=1024, page_size=512, face tile 16x16, bfloat16)
+        cb32_cb_id = shared_ctx.intermed_cb
+        cb32_total_size = 1024
+        cb32_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb32_cb_id,
+            kv_buf,
+            address_offset=kv_offset,
+            total_size=cb32_total_size,
         )
+        cb32_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb32_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=512,
+            tile=ttnn.TileDescriptor(ttnn.Tile([16, 16])),
+        )
+        cb32_desc.format_descriptors = [cb32_fmt]
+        shared_ctx.gated_reduce_params["cb_intermed_descriptor"] = cb32_desc
+        kv_offset += cb32_total_size
 
-        # CB 33: shared_mcast_src (gated reduce output / mcast src)
-        shared_ctx.gated_reduce_params["cb_out_descriptor"] = _overlap_kv(
-            shared_ctx.mcast_src_cb, shared_ctx.gated_reduce_params["cb_out_descriptor"]
+        # CB 33: shared_mcast_src (total_size=512, page_size=512, face tile 16x16, bfloat16)
+        cb33_cb_id = shared_ctx.mcast_src_cb
+        cb33_total_size = 512
+        cb33_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb33_cb_id,
+            kv_buf,
+            address_offset=kv_offset,
+            total_size=cb33_total_size,
         )
+        cb33_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb33_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=512,
+            tile=ttnn.TileDescriptor(ttnn.Tile([16, 16])),
+        )
+        cb33_desc.format_descriptors = [cb33_fmt]
+        shared_ctx.gated_reduce_params["cb_out_descriptor"] = cb33_desc
+        kv_offset += cb33_total_size
 
-        # CB 34: shared_down_mcast_dst
-        shared_ctx.down_mcast_params["dst_cb_descriptor"] = _overlap_kv(
-            shared_ctx.down_mcast_dst_cb, shared_ctx.down_mcast_params["dst_cb_descriptor"]
+        # CB 34: shared_down_mcast_dst (total_size=512, page_size=64, tile=1x32, bfloat16)
+        cb34_cb_id = shared_ctx.down_mcast_dst_cb
+        cb34_total_size = 512
+        cb34_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb34_cb_id,
+            kv_buf,
+            address_offset=kv_offset,
+            total_size=cb34_total_size,
         )
+        cb34_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb34_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=64,
+            tile=ttnn.TileDescriptor(ttnn.Tile([1, 32])),
+        )
+        cb34_desc.format_descriptors = [cb34_fmt]
+        shared_ctx.down_mcast_params["dst_cb_descriptor"] = cb34_desc
+        kv_offset += cb34_total_size
 
-        # CB 36: shared_down_matmul_out
-        shared_ctx.down_matmul_params["output_cb_descriptor"] = _overlap_kv(
-            shared_ctx.down_matmul_params["out_cb"], shared_ctx.down_matmul_params["output_cb_descriptor"]
+        # CB 36: shared_down_matmul_out (total_size=128, page_size=64, tile=1x32, bfloat16)
+        cb36_cb_id = shared_ctx.down_matmul_params["out_cb"]
+        cb36_total_size = 128
+        cb36_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb36_cb_id,
+            kv_buf,
+            address_offset=kv_offset,
+            total_size=cb36_total_size,
         )
+        cb36_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb36_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=64,
+            tile=ttnn.TileDescriptor(ttnn.Tile([1, 32])),
+        )
+        cb36_desc.format_descriptors = [cb36_fmt]
+        shared_ctx.down_matmul_params["output_cb_descriptor"] = cb36_desc
+        kv_offset += cb36_total_size
 
-        # CB 37: shared_residual_add_out
-        shared_ctx.residual_add_params["cb_out_descriptor"] = _overlap_kv(
-            shared_ctx.residual_add_params["out_cb"], shared_ctx.residual_add_params["cb_out_descriptor"]
+        # CB 37: shared_residual_add_out (total_size=128, page_size=64, tile=1x32, bfloat16)
+        cb37_cb_id = shared_ctx.residual_add_params["out_cb"]
+        cb37_total_size = 128
+        cb37_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb37_cb_id,
+            kv_buf,
+            address_offset=kv_offset,
+            total_size=cb37_total_size,
         )
+        cb37_tile = ttnn.Tile([1, 32])
+        cb37_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb37_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=64,
+            tile=ttnn.TileDescriptor(cb37_tile),
+        )
+        cb37_desc.format_descriptors = [cb37_fmt]
+        shared_ctx.residual_add_params["cb_out_descriptor"] = cb37_desc
+        kv_offset += cb37_total_size
 
         # ── Aliased CBs (share offset with source) → sdpa_kv_cache_buffer ──
 
-        # CB 13: mul_cb_in0 → same memory as CB 12
-        routed_ctx.mul_params["cb_in0_descriptor"] = _overlap_kv_at(
-            routed_ctx.mul_cb_in0, routed_ctx.mul_params["cb_in0_descriptor"], cb12_offset
+        # CB 13: mul_cb_in0 → same memory as CB 12 — hardcoded descriptor
+        cb13_cb_id = routed_ctx.mul_cb_in0
+        cb13_total_size = 512
+        cb13_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb13_cb_id,
+            kv_buf,
+            address_offset=cb12_offset,
+            total_size=cb13_total_size,
         )
+        cb13_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb13_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=512,
+            tile=ttnn.TileDescriptor(ttnn.Tile([16, 16])),
+        )
+        cb13_desc.format_descriptors = [cb13_fmt]
+        routed_ctx.mul_params["cb_in0_descriptor"] = cb13_desc
 
-        # CB 14: mul_cb_in1 → same memory as CB 11
-        routed_ctx.mul_params["cb_in1_descriptor"] = _overlap_kv_at(
-            routed_ctx.mul_cb_in1, routed_ctx.mul_params["cb_in1_descriptor"], cb11_offset
+        # CB 14: mul_cb_in1 → same memory as CB 11 — hardcoded descriptor
+        cb14_cb_id = routed_ctx.mul_cb_in1
+        cb14_total_size = 512
+        cb14_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb14_cb_id,
+            kv_buf,
+            address_offset=cb11_offset,
+            total_size=cb14_total_size,
         )
+        cb14_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb14_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=512,
+            tile=ttnn.TileDescriptor(ttnn.Tile([16, 16])),
+        )
+        cb14_desc.format_descriptors = [cb14_fmt]
+        routed_ctx.mul_params["cb_in1_descriptor"] = cb14_desc
 
-        # CB 22: add_cb_in0 → same memory as CB 19
-        routed_ctx.add_params["cb_in0_descriptor"] = _overlap_kv_at(
-            routed_ctx.add_cb_in0, routed_ctx.add_params["cb_in0_descriptor"], cb19_offset
+        # CB 22: add_cb_in0 → same memory as CB 19 (total_size=1792, page_size=1792, tile=32x32, bfloat16)
+        cb22_cb_id = routed_ctx.add_cb_in0
+        cb22_total_size = 1792
+        cb22_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb22_cb_id,
+            kv_buf,
+            address_offset=cb19_offset,
+            total_size=cb22_total_size,
         )
+        cb22_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb22_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=1792,
+            tile=ttnn.TileDescriptor(ttnn.Tile([32, 32])),
+        )
+        cb22_desc.format_descriptors = [cb22_fmt]
+        routed_ctx.add_params["cb_in0_descriptor"] = cb22_desc
 
         # ── CBs → sdpa_out_interm_buffer ──
 
-        # CB 26: residual_mcast_dst
-        routed_ctx.residual_mcast_params["dst_cb_descriptor"] = _overlap_out(
-            routed_ctx.residual_mcast_dst_cb, routed_ctx.residual_mcast_params["dst_cb_descriptor"]
+        # CB 26: residual_mcast_dst (total_size=14336, page_size=64, tile=1x32, bfloat16)
+        cb26_cb_id = routed_ctx.residual_mcast_dst_cb
+        cb26_total_size = 14336
+        cb26_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb26_cb_id,
+            out_buf,
+            address_offset=out_offset,
+            total_size=cb26_total_size,
         )
+        cb26_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb26_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=64,
+            tile=ttnn.TileDescriptor(ttnn.Tile([1, 32])),
+        )
+        cb26_desc.format_descriptors = [cb26_fmt]
+        routed_ctx.residual_mcast_params["dst_cb_descriptor"] = cb26_desc
+        out_offset += cb26_total_size
 
-        # CB 30: shared_group1 (ag gather dst)
-        cb30_offset = out_offset
-        shared_ctx.gated_reduce_params["cb_group1_descriptor"] = _overlap_out(
-            shared_ctx.group1_cb, shared_ctx.gated_reduce_params["cb_group1_descriptor"]
+        # CB 30: shared_group1 (ag gather dst) (total_size=4096, page_size=512, face tile 16x16, bfloat16)
+        cb30_cb_id = shared_ctx.group1_cb
+        cb30_total_size = 4096
+        cb30_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb30_cb_id,
+            out_buf,
+            address_offset=out_offset,
+            total_size=cb30_total_size,
         )
-        shared_ctx.ag_receiver_data_addr = out_addr + cb30_offset
+        cb30_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb30_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=512,
+            tile=ttnn.TileDescriptor(ttnn.Tile([16, 16])),
+        )
+        cb30_desc.format_descriptors = [cb30_fmt]
+        shared_ctx.gated_reduce_params["cb_group1_descriptor"] = cb30_desc
+        shared_ctx.ag_receiver_data_addr = out_addr + out_offset
+        out_offset += cb30_total_size
 
-        # CB 31: shared_group2 (bg gather dst)
-        cb31_offset = out_offset
-        shared_ctx.gated_reduce_params["cb_group2_descriptor"] = _overlap_out(
-            shared_ctx.group2_cb, shared_ctx.gated_reduce_params["cb_group2_descriptor"]
+        # CB 31: shared_group2 (bg gather dst) (total_size=4096, page_size=512, face tile 16x16, bfloat16)
+        cb31_cb_id = shared_ctx.group2_cb
+        cb31_total_size = 4096
+        cb31_desc = ttnn.cb_descriptor_from_sharded_tensor(
+            cb31_cb_id,
+            out_buf,
+            address_offset=out_offset,
+            total_size=cb31_total_size,
         )
-        shared_ctx.bg_receiver_data_addr = out_addr + cb31_offset
+        cb31_fmt = ttnn.CBFormatDescriptor(
+            buffer_index=cb31_cb_id,
+            data_format=ttnn.bfloat16,
+            page_size=512,
+            tile=ttnn.TileDescriptor(ttnn.Tile([16, 16])),
+        )
+        cb31_desc.format_descriptors = [cb31_fmt]
+        shared_ctx.gated_reduce_params["cb_group2_descriptor"] = cb31_desc
+        shared_ctx.bg_receiver_data_addr = out_addr + out_offset
+        out_offset += cb31_total_size
 
     @staticmethod
     def op(
         input_tensor,
         mcast_output_tensor,
         gate_mm_weights_tensor,
-        gate_mm_output_tensor,
         gate_input_tensor,
         gate_bias_tensor,
         gate_indices_tensor,
@@ -3124,12 +3407,8 @@ class MoeOp:
         expert_index_tensor,
         expert_scale_tensor,
         gate_proj_weights_tensor,
-        gate_proj_output_tensor,
         up_proj_weights_tensor,
-        up_proj_mm_out_tensor,
-        fused_output_tensor,
         down_proj_gather_output_tensor,
-        down_proj_mcast_output_tensor,
         down_proj_weights_tensor,
         down_proj_output_tensor,
         fused_add_tensor,
@@ -3139,18 +3418,9 @@ class MoeOp:
         # Shared expert tensors
         shared_residual_mcast_src_tensor,
         shared_gate_up_weights_tensor,
-        shared_residual_mcast_dst_tensor,
         shared_down_mcast_dst_tensor,
         shared_down_weights_tensor,
         shared_output_tensor,
-        # Shared expert tensor-backed CB tensors
-        shared_ag_gather_dst_tensor,
-        shared_bg_gather_dst_tensor,
-        shared_gu_out_tensor,
-        shared_intermed_tensor,
-        shared_down_mcast_src_tensor,
-        shared_down_matmul_out_tensor,
-        shared_residual_add_out_tensor,
         shared_k_parallel,
         shared_n_parallel,
         epsilon=1e-6,
@@ -3184,7 +3454,6 @@ class MoeOp:
             input_tensor,
             mcast_output_tensor,
             gate_mm_weights_tensor,
-            gate_mm_output_tensor,
             gate_input_tensor,
             gate_bias_tensor,
             gate_indices_tensor,
@@ -3193,18 +3462,13 @@ class MoeOp:
             expert_index_tensor,
             expert_scale_tensor,
             gate_proj_weights_tensor,
-            gate_proj_output_tensor,
             up_proj_weights_tensor,
-            up_proj_mm_out_tensor,
-            fused_output_tensor,
             down_proj_gather_output_tensor,
-            down_proj_mcast_output_tensor,
             down_proj_weights_tensor,
             down_proj_output_tensor,
             fused_add_tensor,
             final_output_tensor,
             shared_residual_mcast_src_tensor=shared_residual_mcast_src_tensor,
-            shared_residual_mcast_dst_tensor=shared_residual_mcast_dst_tensor,
             rmsnorm_gamma_tensor=rmsnorm_gamma_tensor,
             epsilon=epsilon,
             use_hardcoded_expert_index=use_hardcoded_expert_index,
@@ -3237,13 +3501,6 @@ class MoeOp:
             shared_down_mcast_dst_tensor=shared_down_mcast_dst_tensor,
             shared_down_weights_tensor=shared_down_weights_tensor,
             shared_output_tensor=shared_output_tensor,
-            shared_ag_gather_dst_tensor=shared_ag_gather_dst_tensor,
-            shared_bg_gather_dst_tensor=shared_bg_gather_dst_tensor,
-            shared_gu_out_tensor=shared_gu_out_tensor,
-            shared_intermed_tensor=shared_intermed_tensor,
-            shared_down_mcast_src_tensor=shared_down_mcast_src_tensor,
-            shared_down_matmul_out_tensor=shared_down_matmul_out_tensor,
-            shared_residual_add_out_tensor=shared_residual_add_out_tensor,
             num_tiles_k=routed_ctx.num_tiles_k,
             tile_1x32_size=routed_ctx.tile_1x32_size,
             data_format=routed_ctx.data_format,

@@ -266,110 +266,6 @@ def create_shared_expert_tensors(device, M, K_gate, mcast_grid, mesh_mapper=None
         **from_torch_kwargs,
     )
 
-    # ── Tensor-backed CB tensors ──
-
-    # CB 30/31: Gate/Up gather destination (64 tiles each on sender core)
-    total_gather_tiles = k_parallel * n_parallel  # 64
-    ag_dummy_shape = (total_gather_tiles, 32)
-    ag_dummy_shard_spec = ttnn.ShardSpec(sender_core_grid, ag_dummy_shape, ttnn.ShardOrientation.ROW_MAJOR)
-    ag_dummy_mem = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, ag_dummy_shard_spec)
-    ttnn_ag_gather_dst = ttnn.from_torch(
-        torch.zeros(total_gather_tiles, 32, dtype=torch.bfloat16),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=ag_dummy_mem,
-        tile=a_tile,
-        **from_torch_kwargs,
-    )
-    ttnn_bg_gather_dst = ttnn.from_torch(
-        torch.zeros(total_gather_tiles, 32, dtype=torch.bfloat16),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=ag_dummy_mem,
-        tile=a_tile,
-        **from_torch_kwargs,
-    )
-
-    # Determine face-view tile for intermed/mcast_src CBs
-    from models.demos.deepseek_v3_b1.fused_ops.face_view_utils import FACE_HEIGHT, FACE_WIDTH, can_use_face_view
-
-    use_face_view = can_use_face_view(M, 32, k_parallel, n_parallel)
-    assert use_face_view, "Expected face_view=True for M=1, tile_w=32, k_parallel=8, n_parallel=8"
-    face_tile = ttnn.Tile([FACE_HEIGHT, FACE_WIDTH])
-
-    # CB 29: Gate/Up matmul output (1 tile per core on 128 compute cores)
-    gu_out_shard = ttnn.ShardSpec(compute_core_grid, (M, 32), ttnn.ShardOrientation.ROW_MAJOR)
-    gu_out_mem = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, gu_out_shard)
-    num_compute_cores = len(compute_cores_list)
-    ttnn_gu_out = ttnn.from_torch(
-        torch.zeros((M * num_compute_cores, 32), dtype=torch.bfloat16),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=gu_out_mem,
-        tile=a_tile,
-        **from_torch_kwargs,
-    )
-
-    # CB 32: Gated reduce intermediate (2 face tiles on sender core)
-    intermed_shard = ttnn.ShardSpec(sender_core_grid, (2 * FACE_HEIGHT, FACE_WIDTH), ttnn.ShardOrientation.ROW_MAJOR)
-    intermed_mem = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, intermed_shard)
-    ttnn_intermed = ttnn.from_torch(
-        torch.zeros((2 * FACE_HEIGHT, FACE_WIDTH), dtype=torch.bfloat16),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=intermed_mem,
-        tile=face_tile,
-        **from_torch_kwargs,
-    )
-
-    # CB 33: Gated reduce output / down mcast source (1 face tile on sender core)
-    mcast_src_shard = ttnn.ShardSpec(sender_core_grid, (FACE_HEIGHT, FACE_WIDTH), ttnn.ShardOrientation.ROW_MAJOR)
-    mcast_src_mem = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, mcast_src_shard)
-    ttnn_down_mcast_src = ttnn.from_torch(
-        torch.zeros((FACE_HEIGHT, FACE_WIDTH), dtype=torch.bfloat16),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=mcast_src_mem,
-        tile=face_tile,
-        **from_torch_kwargs,
-    )
-
-    # CB 36: Down proj matmul output (N_per_core/32 tiles of [1,32] per core on 112 matmul cores)
-    down_matmul_out_shard = ttnn.ShardSpec(matmul_core_grid, (M, N_per_core), ttnn.ShardOrientation.ROW_MAJOR)
-    down_matmul_out_mem = ttnn.MemoryConfig(
-        ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, down_matmul_out_shard
-    )
-    num_matmul_cores = DownProj.NUM_MATMUL_CORES
-    ttnn_down_matmul_out = ttnn.from_torch(
-        torch.zeros((M, N_per_core * num_matmul_cores), dtype=torch.bfloat16),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=down_matmul_out_mem,
-        tile=out_tile,
-        **from_torch_kwargs,
-    )
-
-    # CB 37: Residual add output (same shape as down matmul output on 112 matmul cores)
-    residual_add_out_shard = ttnn.ShardSpec(matmul_core_grid, (M, N_per_core), ttnn.ShardOrientation.ROW_MAJOR)
-    residual_add_out_mem = ttnn.MemoryConfig(
-        ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, residual_add_out_shard
-    )
-    ttnn_residual_add_out = ttnn.from_torch(
-        torch.zeros((M, N_per_core * num_matmul_cores), dtype=torch.bfloat16),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=residual_add_out_mem,
-        tile=out_tile,
-        **from_torch_kwargs,
-    )
-
     return {
         # TTNN tensors
         "ttnn_activation": ttnn_activation,
@@ -381,14 +277,6 @@ def create_shared_expert_tensors(device, M, K_gate, mcast_grid, mesh_mapper=None
         # Params
         "k_parallel": k_parallel,
         "n_parallel": n_parallel,
-        # Tensor-backed CB tensors
-        "ttnn_ag_gather_dst": ttnn_ag_gather_dst,
-        "ttnn_bg_gather_dst": ttnn_bg_gather_dst,
-        "ttnn_gu_out": ttnn_gu_out,
-        "ttnn_intermed": ttnn_intermed,
-        "ttnn_down_mcast_src": ttnn_down_mcast_src,
-        "ttnn_down_matmul_out": ttnn_down_matmul_out,
-        "ttnn_residual_add_out": ttnn_residual_add_out,
         # Torch tensors for golden
         "torch_activation": torch_activation,
         "torch_gate_weights": torch_gate_weights,
@@ -533,21 +421,6 @@ def create_routed_expert_tensors(device, use_hardcoded_expert_index, mesh_mapper
         **from_torch_kwargs,
     )
 
-    # ── Residual mcast destination tensor (on full mcast grid, populated by residual mcast) ──
-    residual_mcast_dst_shard = ttnn.ShardSpec(mcast_output_core_grid, (M, K), ttnn.ShardOrientation.ROW_MAJOR)
-    residual_mcast_dst_mem = ttnn.MemoryConfig(
-        ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, residual_mcast_dst_shard
-    )
-    ttnn_residual_mcast_dst = ttnn.from_torch(
-        torch.zeros(M, K, dtype=torch.bfloat16).float(),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=residual_mcast_dst_mem,
-        tile=tile_1x32,
-        **from_torch_kwargs,
-    )
-
     # Gate matmul weights: width-sharded across 8 cores
     gate_mm_weights_shard_spec = ttnn.ShardSpec(
         compute_core_grid,
@@ -565,26 +438,6 @@ def create_routed_expert_tensors(device, use_hardcoded_expert_index, mesh_mapper
         device=device,
         memory_config=gate_mm_weights_mem_config,
         tile=tile_32x32,
-        **from_torch_kwargs,
-    )
-
-    # Gate matmul output: width-sharded across compute cores
-    gate_mm_output_shard_spec = ttnn.ShardSpec(
-        compute_core_grid,
-        (M, N_per_core),
-        ttnn.ShardOrientation.ROW_MAJOR,
-    )
-    gate_mm_output_mem_config = ttnn.MemoryConfig(
-        ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, gate_mm_output_shard_spec
-    )
-
-    ttnn_gate_mm_output = ttnn.from_torch(
-        torch.zeros((M, N), dtype=torch.bfloat16),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=gate_mm_output_mem_config,
-        tile=tile_1x32,
         **from_torch_kwargs,
     )
 
@@ -697,7 +550,7 @@ def create_routed_expert_tensors(device, use_hardcoded_expert_index, mesh_mapper
 
     (
         gate_proj_weights,
-        gate_proj_output,
+        _gate_proj_output,
         expert_weights_dict,
         gate_proj_expert_tensors,
     ) = create_expert_matmul_tensors(
@@ -717,7 +570,7 @@ def create_routed_expert_tensors(device, use_hardcoded_expert_index, mesh_mapper
     # up_proj matmul tensors
     (
         up_proj_weights,
-        up_proj_mm_out_tensor,
+        _up_proj_mm_out,
         up_proj_weights_dict,
         up_proj_expert_tensors,
     ) = create_expert_matmul_tensors(
@@ -734,18 +587,8 @@ def create_routed_expert_tensors(device, use_hardcoded_expert_index, mesh_mapper
         mesh_mapper=mesh_mapper,
     )
 
-    # Fused output tensor
     num_banks = device.dram_grid_size().x
     gate_proj_N_padded = ((gate_proj_N + num_banks * 32 - 1) // (num_banks * 32)) * (num_banks * 32)
-    fused_output_tensor = ttnn.from_torch(
-        torch.zeros([1, 1, M, gate_proj_N_padded]).bfloat16().float(),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=up_proj_mm_out_tensor.memory_config(),
-        tile=up_proj_mm_out_tensor.get_tile(),
-        **from_torch_kwargs,
-    )
 
     # down_proj tensors
     down_proj_K = gate_proj_N
@@ -765,24 +608,6 @@ def create_routed_expert_tensors(device, use_hardcoded_expert_index, mesh_mapper
         layout=ttnn.TILE_LAYOUT,
         device=device,
         memory_config=down_proj_gather_mem_config,
-        tile=tile_1x32,
-        **from_torch_kwargs,
-    )
-
-    down_proj_mcast_shard_spec = ttnn.ShardSpec(
-        mcast_output_core_grid,
-        (M, gate_proj_N_padded),
-        ttnn.ShardOrientation.ROW_MAJOR,
-    )
-    down_proj_mcast_mem_config = ttnn.MemoryConfig(
-        ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, down_proj_mcast_shard_spec
-    )
-    down_proj_mcast_output_tensor = ttnn.from_torch(
-        torch.zeros([M, gate_proj_N_padded]).bfloat16(),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=down_proj_mcast_mem_config,
         tile=tile_1x32,
         **from_torch_kwargs,
     )
@@ -860,12 +685,11 @@ def create_routed_expert_tensors(device, use_hardcoded_expert_index, mesh_mapper
         # TTNN tensors for op()
         "ttnn_rmsnorm_output": ttnn_rmsnorm_output,
         "ttnn_residual_mcast_src": ttnn_residual_mcast_src,
-        "ttnn_residual_mcast_dst": ttnn_residual_mcast_dst,
+        # ttnn_residual_mcast_dst removed (CB 26 overlapped)
         "ttnn_rmsnorm_gamma": ttnn_rmsnorm_gamma,
         "torch_rmsnorm_gamma": torch_rmsnorm_gamma,
         "ttnn_mcast_output": ttnn_mcast_output,
         "ttnn_gate_mm_weights": ttnn_gate_mm_weights,
-        "ttnn_gate_mm_output": ttnn_gate_mm_output,
         "ttnn_gate_input": ttnn_gate_input,
         "ttnn_gate_bias": ttnn_gate_bias,
         "ttnn_gate_indices": ttnn_gate_indices,
@@ -874,12 +698,9 @@ def create_routed_expert_tensors(device, use_hardcoded_expert_index, mesh_mapper
         "expert_index_tensor": expert_index_tensor,
         "expert_scale_tensor": expert_scale_tensor,
         "gate_proj_weights": gate_proj_weights,
-        "gate_proj_output": gate_proj_output,
         "up_proj_weights": up_proj_weights,
-        "up_proj_mm_out_tensor": up_proj_mm_out_tensor,
-        "fused_output_tensor": fused_output_tensor,
         "down_proj_gather_output_tensor": down_proj_gather_output_tensor,
-        "down_proj_mcast_output_tensor": down_proj_mcast_output_tensor,
+        # down_proj_mcast_output_tensor removed (CB 17 overlapped)
         "down_proj_weights": down_proj_weights,
         "down_proj_output": down_proj_output,
         "fused_add_tensor": fused_add_tensor,
@@ -994,7 +815,6 @@ def test_moe_fused(device, use_hardcoded_expert_index):
         r["ttnn_rmsnorm_output"],
         r["ttnn_mcast_output"],
         r["ttnn_gate_mm_weights"],
-        r["ttnn_gate_mm_output"],
         r["ttnn_gate_input"],
         r["ttnn_gate_bias"],
         r["ttnn_gate_indices"],
@@ -1003,12 +823,8 @@ def test_moe_fused(device, use_hardcoded_expert_index):
         r["expert_index_tensor"],
         r["expert_scale_tensor"],
         r["gate_proj_weights"],
-        r["gate_proj_output"],
         r["up_proj_weights"],
-        r["up_proj_mm_out_tensor"],
-        r["fused_output_tensor"],
         r["down_proj_gather_output_tensor"],
-        r["down_proj_mcast_output_tensor"],
         r["down_proj_weights"],
         r["down_proj_output"],
         s["ttnn_output_mcast_dst"],
@@ -1018,18 +834,10 @@ def test_moe_fused(device, use_hardcoded_expert_index):
         # Shared expert tensors
         shared_residual_mcast_src_tensor=r["ttnn_residual_mcast_src"],
         shared_gate_up_weights_tensor=s["ttnn_gate_up_weights"],
-        shared_residual_mcast_dst_tensor=r["ttnn_residual_mcast_dst"],
         shared_down_mcast_dst_tensor=s["ttnn_down_mcast_dst"],
         shared_down_weights_tensor=s["ttnn_down_weights"],
         shared_output_tensor=s["ttnn_output"],
         # Shared expert tensor-backed CB tensors
-        shared_ag_gather_dst_tensor=s["ttnn_ag_gather_dst"],
-        shared_bg_gather_dst_tensor=s["ttnn_bg_gather_dst"],
-        shared_gu_out_tensor=s["ttnn_gu_out"],
-        shared_intermed_tensor=s["ttnn_intermed"],
-        shared_down_mcast_src_tensor=s["ttnn_down_mcast_src"],
-        shared_down_matmul_out_tensor=s["ttnn_down_matmul_out"],
-        shared_residual_add_out_tensor=s["ttnn_residual_add_out"],
         shared_k_parallel=s["k_parallel"],
         shared_n_parallel=s["n_parallel"],
         use_hardcoded_expert_index=use_hardcoded_expert_index,
