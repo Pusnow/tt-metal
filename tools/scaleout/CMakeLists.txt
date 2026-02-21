@@ -1,4 +1,4 @@
-project(scaleout_tools)
+
 
 add_executable(
     run_cluster_validation
@@ -120,7 +120,7 @@ set_target_properties(
     2d_big_mesh_cabling_gen
     PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY
-            ${CMAKE_BINARY_DIR}/tools/scaleout
+            ${PROJECT_BINARY_DIR}/tools/scaleout
 )
 
 add_dependencies(2d_big_mesh_cabling_gen scaleout_generated_protos)
@@ -141,7 +141,7 @@ set_target_properties(
     run_cabling_generator
     PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY
-            ${CMAKE_BINARY_DIR}/tools/scaleout
+            ${PROJECT_BINARY_DIR}/tools/scaleout
 )
 
 add_dependencies(run_cabling_generator scaleout_generated_protos)
@@ -162,7 +162,7 @@ set_target_properties(
     generate_cluster_descriptor
     PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY
-            ${CMAKE_BINARY_DIR}/tools/scaleout
+            ${PROJECT_BINARY_DIR}/tools/scaleout
 )
 
 add_dependencies(generate_cluster_descriptor scaleout_generated_protos)
@@ -197,7 +197,7 @@ target_include_directories(
     SYSTEM
     PUBLIC
         ${CMAKE_CURRENT_BINARY_DIR}
-        ${CMAKE_BINARY_DIR}/tt_metal/fabric
+        ${PROJECT_BINARY_DIR}/tt_metal/fabric
 )
 
 target_link_libraries(
@@ -220,15 +220,15 @@ set_target_properties(
     generate_mgd
     PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY
-            ${CMAKE_BINARY_DIR}/tools/scaleout
+            ${PROJECT_BINARY_DIR}/tools/scaleout
 )
 
 target_include_directories(
     generate_mgd
     SYSTEM
     PRIVATE
-        ${CMAKE_BINARY_DIR}/tools/scaleout
-        ${CMAKE_BINARY_DIR}/tt_metal/fabric
+        ${PROJECT_BINARY_DIR}/tools/scaleout
+        ${PROJECT_BINARY_DIR}/tt_metal/fabric
 )
 
 target_sources(generate_mgd PRIVATE $<TARGET_OBJECTS:fabric>)

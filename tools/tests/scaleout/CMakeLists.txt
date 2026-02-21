@@ -8,7 +8,7 @@ set_target_properties(
 )
 
 # Add the protobuf generated headers directory for tests
-target_include_directories(test_factory_system_descriptor SYSTEM PRIVATE ${CMAKE_BINARY_DIR}/tools/scaleout)
+target_include_directories(test_factory_system_descriptor SYSTEM PRIVATE ${PROJECT_BINARY_DIR}/tools/scaleout)
 
 target_link_libraries(
     test_factory_system_descriptor
@@ -33,7 +33,7 @@ set_target_properties(
             ${PROJECT_BINARY_DIR}/test/tools/scaleout
 )
 
-target_include_directories(test_descriptor_merger SYSTEM PRIVATE ${CMAKE_BINARY_DIR}/tools/scaleout)
+target_include_directories(test_descriptor_merger SYSTEM PRIVATE ${PROJECT_BINARY_DIR}/tools/scaleout)
 
 target_link_libraries(
     test_descriptor_merger
@@ -73,7 +73,7 @@ target_include_directories(
     test_link_retraining
     SYSTEM
     PRIVATE
-        ${CMAKE_BINARY_DIR}/tools/scaleout # For generated protobuf headers
+        ${PROJECT_BINARY_DIR}/tools/scaleout # For generated protobuf headers
 )
 
 target_link_libraries(
@@ -104,8 +104,8 @@ target_include_directories(
     PRIVATE
         ${PROJECT_SOURCE_DIR}
         ${PROJECT_SOURCE_DIR}/tt_metal
-        ${CMAKE_BINARY_DIR}/tools/scaleout
-        ${CMAKE_BINARY_DIR}/tt_metal/fabric
+        ${PROJECT_BINARY_DIR}/tools/scaleout
+        ${PROJECT_BINARY_DIR}/tt_metal/fabric
         "$<TARGET_PROPERTY:TT::Metalium,INCLUDE_DIRECTORIES>"
 )
 
